@@ -1,0 +1,865 @@
+import Cocoa
+import QuartzCore
+
+@MainActor
+final class PreviewPanel: NSPanel {
+    var onWindowActivated: ((PreviewWindowInfo) -> Void)?
+    var onWindowClosed: ((CGWindowID) -> Void)?
+
+    private let rootContainer = NSView()
+    private let scrollView = NSScrollView()
+    private let stackView = NSStackView()
+    private var cards: [CGWindowID: ThumbnailCardView] = [:]
+
+    private var glassHost: NSView?
+    private var visualEffectFallback: NSVisualEffectView?
+
+    private let cornerRadius: CGFloat = 16
+    private let panelPadding: CGFloat = 6
+    private let cardSpacing: CGFloat = 6
+    private let maxPanelWidthRatio: CGFloat = 0.88
+    /// Leave comfortable clearance above the Dock so macOS's native tooltip bubble renders cleanly without clipping.
+    private let dockGap: CGFloat = 38
+
+    private var isHiding = false
+    private var hideGeneration: UInt64 = 0
+    private var lastDockPosition: DockPosition = .bottom
+
+    init() {
+        super.init(
+            contentRect: .zero,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: true
+        )
+
+        isFloatingPanel = true
+        level = .popUpMenu
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        acceptsMouseMovedEvents = true
+        animationBehavior = .none
+
+        rootContainer.wantsLayer = true
+        rootContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        contentView = rootContainer
+
+        stackView.orientation = .horizontal
+        stackView.spacing = cardSpacing
+        // Always top-align so every window title bar sits on one crisp horizontal line (Windows style).
+        stackView.alignment = .top
+        stackView.distribution = .gravityAreas
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+
+        let docView = FlippedDocumentView()
+        docView.translatesAutoresizingMaskIntoConstraints = true
+        docView.addSubview(stackView)
+
+        scrollView.drawsBackground = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = docView
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        NSLayoutConstraint.activate([
+            stackView.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: panelPadding),
+            stackView.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -panelPadding),
+            stackView.topAnchor.constraint(equalTo: docView.topAnchor, constant: panelPadding),
+            stackView.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -panelPadding)
+        ])
+
+        installGlassSurface(wrapping: scrollView)
+    }
+
+    private func installGlassSurface(wrapping innerView: NSView) {
+        let host: NSView
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = cornerRadius
+            glass.style = (AppSettings.shared.glassStyle == .clear) ? .clear : .regular
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.contentView = innerView
+            host = glass
+            glassHost = glass
+        } else {
+            let effect = NSVisualEffectView()
+            effect.material = .popover
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.maskImage = Self.roundedMaskImage(cornerRadius: cornerRadius)
+            effect.addSubview(innerView)
+            NSLayoutConstraint.activate([
+                innerView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                innerView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                innerView.topAnchor.constraint(equalTo: effect.topAnchor),
+                innerView.bottomAnchor.constraint(equalTo: effect.bottomAnchor)
+            ])
+            host = effect
+            visualEffectFallback = effect
+        }
+
+        host.translatesAutoresizingMaskIntoConstraints = false
+        rootContainer.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: rootContainer.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: rootContainer.trailingAnchor),
+            host.topAnchor.constraint(equalTo: rootContainer.topAnchor),
+            host.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor)
+        ])
+    }
+
+    func refreshVisualStyle() {
+        applyAppearanceAndGlassStyle()
+    }
+
+    private func resolvedIsDark() -> Bool {
+        switch AppSettings.shared.appearanceMode {
+        case .dark:
+            return true
+        case .light:
+            return false
+        case .system:
+            let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .darkAqua
+        }
+    }
+
+    private func applyAppearanceAndGlassStyle() {
+        let isDark = resolvedIsDark()
+        let glassStyle = AppSettings.shared.glassStyle
+
+        switch AppSettings.shared.appearanceMode {
+        case .system:
+            appearance = nil
+        case .light:
+            appearance = NSAppearance(named: .aqua)
+        case .dark:
+            appearance = NSAppearance(named: .darkAqua)
+        }
+
+        if #available(macOS 26.0, *), let glass = glassHost as? NSGlassEffectView {
+            glass.cornerRadius = cornerRadius
+            glass.style = (glassStyle == .clear) ? .clear : .regular
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            // Keep light mode untinted so native Liquid Glass refraction shines clearly;
+            // apply only a subtle dark tint in dark mode to prevent wash-out over white pages.
+            switch (isDark, glassStyle) {
+            case (true, .regular):
+                glass.tintColor = NSColor(calibratedWhite: 0.08, alpha: 0.42)
+            case (true, .clear):
+                glass.tintColor = NSColor(calibratedWhite: 0.04, alpha: 0.12)
+            case (false, .regular):
+                glass.tintColor = nil
+            case (false, .clear):
+                glass.tintColor = nil
+            }
+        } else if let effect = visualEffectFallback {
+            effect.material = (glassStyle == .clear) ? .underWindowBackground : .popover
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.layer?.backgroundColor = isDark
+                ? NSColor(calibratedWhite: 0.08, alpha: glassStyle == .clear ? 0.25 : 0.50).cgColor
+                : NSColor(calibratedWhite: 0.98, alpha: glassStyle == .clear ? 0.12 : 0.35).cgColor
+            rootContainer.layer?.cornerRadius = cornerRadius
+            rootContainer.layer?.borderWidth = 0.5
+            rootContainer.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.16)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+            return
+        }
+
+        // Let native NSGlassEffectView draw its own clean rim highlight & shadow with zero dark border artifact.
+        rootContainer.layer?.borderWidth = 0
+        rootContainer.layer?.borderColor = nil
+        rootContainer.layer?.cornerRadius = cornerRadius
+    }
+
+    func show(
+        windows: [PreviewWindowInfo],
+        hovered: HoveredDockApp
+    ) -> [(window: PreviewWindowInfo, layer: CALayer, targetPointSize: CGSize)] {
+        hideGeneration &+= 1
+        let wasVisible = isVisible && !isHiding && alphaValue > 0.05
+        isHiding = false
+        lastDockPosition = hovered.dockPosition
+
+        applyAppearanceAndGlassStyle()
+        clearCards()
+
+        let sizeMode = AppSettings.shared.sizeMode
+        let preferredThumbSize = AppSettings.shared.thumbnailSize
+        let preferredCardWidth = AppSettings.shared.cardWidth
+        let maxPanelWidth = hovered.screen.visibleFrame.width * maxPanelWidthRatio
+        let count = CGFloat(windows.count)
+        let rawTotalWidth = panelPadding * 2 + count * preferredCardWidth + max(0, count - 1) * cardSpacing
+        let needsScroll = rawTotalWidth > maxPanelWidth
+        let cardWidth: CGFloat = needsScroll
+            ? max(168, preferredCardWidth * 0.88).rounded(.down)
+            : preferredCardWidth
+        let innerWidth = cardWidth - ThumbnailCardView.cardPadding * 2
+        let scale = innerWidth / max(1, preferredThumbSize.width)
+        let fixedThumbSize = CGSize(
+            width: innerWidth.rounded(.down),
+            height: (preferredThumbSize.height * scale).rounded(.down)
+        )
+        let icon = hovered.app.icon
+
+        var targets: [(window: PreviewWindowInfo, layer: CALayer, targetPointSize: CGSize)] = []
+
+        for window in windows {
+            let thumbSize: CGSize
+            switch sizeMode {
+            case .fixed:
+                thumbSize = fixedThumbSize
+            case .dynamic:
+                thumbSize = Self.thumbnailSize(for: window.bounds, targetWidth: innerWidth)
+            }
+            let card = ThumbnailCardView(
+                window: window,
+                appIcon: icon,
+                cardWidth: cardWidth,
+                thumbnailSize: thumbSize
+            )
+            card.onSelect = { [weak self] info in
+                self?.onWindowActivated?(info)
+            }
+            card.onClose = { [weak self] info in
+                if WindowFinder.close(window: info) {
+                    self?.removeCard(windowID: info.id)
+                    self?.onWindowClosed?(info.id)
+                }
+            }
+            card.onMinimize = { [weak self] info in
+                if WindowFinder.toggleMinimize(window: info) {
+                    self?.onWindowActivated?(info)
+                }
+            }
+            cards[window.id] = card
+            stackView.addArrangedSubview(card)
+            targets.append((window, card.thumbnailLayer, thumbSize))
+        }
+
+        scrollView.hasHorizontalScroller = needsScroll
+        stackView.layoutSubtreeIfNeeded()
+        let contentSize = stackView.fittingSize
+        let totalDocWidth = contentSize.width + panelPadding * 2
+        let totalDocHeight = contentSize.height + panelPadding * 2
+        let panelWidth = min(maxPanelWidth, totalDocWidth)
+        let panelHeight = totalDocHeight
+        if let docView = scrollView.documentView {
+            docView.setFrameSize(CGSize(width: max(panelWidth, totalDocWidth), height: panelHeight))
+            docView.layoutSubtreeIfNeeded()
+        }
+        let finalSize = CGSize(width: panelWidth.rounded(.up), height: panelHeight.rounded(.up))
+        let finalOrigin = calculateOrigin(panelSize: finalSize, hovered: hovered)
+        let finalFrame = CGRect(origin: finalOrigin, size: finalSize)
+
+        let animate = AppSettings.shared.animationsEnabled
+
+        if wasVisible && animate {
+            // Smooth cross-icon slide & resize transition.
+            scrollView.alphaValue = 0.0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.19
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                self.animator().setFrame(finalFrame, display: true)
+                self.animator().alphaValue = 1.0
+                self.scrollView.animator().alphaValue = 1.0
+            }
+        } else if animate {
+            // Slide gently out from the Dock edge + fade in.
+            let offset = entryOffset(for: hovered.dockPosition, distance: 10)
+            let startFrame = finalFrame.offsetBy(dx: offset.dx, dy: offset.dy)
+            alphaValue = 0.0
+            setFrame(startFrame, display: true)
+            orderFrontRegardless()
+            invalidateShadow()
+
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                self.animator().setFrame(finalFrame, display: true)
+                self.animator().alphaValue = 1.0
+            }
+        } else {
+            alphaValue = 1.0
+            scrollView.alphaValue = 1.0
+            setFrame(finalFrame, display: true)
+            orderFrontRegardless()
+            invalidateShadow()
+        }
+
+        return targets
+    }
+
+    func hideAndClear(completion: (() -> Void)? = nil) {
+        guard isVisible else {
+            clearCards()
+            completion?()
+            return
+        }
+
+        hideGeneration &+= 1
+        let currentGen = hideGeneration
+        isHiding = true
+
+        guard AppSettings.shared.animationsEnabled else {
+            orderOut(nil)
+            clearCards()
+            isHiding = false
+            completion?()
+            return
+        }
+
+        let offset = entryOffset(for: lastDockPosition, distance: 6)
+        let targetFrame = frame.offsetBy(dx: offset.dx, dy: offset.dy)
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.allowsImplicitAnimation = true
+            self.animator().setFrame(targetFrame, display: true)
+            self.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.hideGeneration == currentGen else { return }
+                self.orderOut(nil)
+                self.clearCards()
+                self.isHiding = false
+                completion?()
+            }
+        })
+    }
+
+    private func removeCard(windowID: CGWindowID) {
+        guard let card = cards.removeValue(forKey: windowID) else { return }
+        stackView.removeArrangedSubview(card)
+        card.removeFromSuperview()
+        if cards.isEmpty {
+            hideAndClear()
+            return
+        }
+        stackView.layoutSubtreeIfNeeded()
+        let contentSize = stackView.fittingSize
+        let newSize = CGSize(
+            width: min(frame.width, contentSize.width + panelPadding * 2),
+            height: contentSize.height + panelPadding * 2
+        )
+        let newOrigin = CGPoint(x: frame.midX - newSize.width / 2, y: frame.origin.y)
+        let newFrame = CGRect(origin: newOrigin, size: newSize)
+
+        if AppSettings.shared.animationsEnabled {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                self.animator().setFrame(newFrame, display: true)
+            }
+        } else {
+            setFrame(newFrame, display: true)
+        }
+    }
+
+    private func clearCards() {
+        for card in cards.values {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            card.thumbnailLayer.contents = nil
+            CATransaction.commit()
+            stackView.removeArrangedSubview(card)
+            card.removeFromSuperview()
+        }
+        cards.removeAll()
+    }
+
+    private func entryOffset(for position: DockPosition, distance: CGFloat) -> CGVector {
+        switch position {
+        case .left: return CGVector(dx: -distance, dy: 0)
+        case .right: return CGVector(dx: distance, dy: 0)
+        case .top: return CGVector(dx: 0, dy: distance)
+        case .bottom, .unknown: return CGVector(dx: 0, dy: -distance)
+        }
+    }
+
+    private func calculateOrigin(panelSize: CGSize, hovered: HoveredDockApp) -> CGPoint {
+        let screenFrame = hovered.screen.frame
+        let icon = hovered.iconFrame
+
+        var origin = CGPoint.zero
+        switch hovered.dockPosition {
+        case .left:
+            origin.x = icon.maxX + dockGap
+            origin.y = icon.midY - panelSize.height / 2
+        case .right:
+            origin.x = icon.minX - panelSize.width - dockGap
+            origin.y = icon.midY - panelSize.height / 2
+        case .top:
+            origin.x = icon.midX - panelSize.width / 2
+            origin.y = icon.minY - panelSize.height - dockGap
+        case .bottom, .unknown:
+            origin.x = icon.midX - panelSize.width / 2
+            origin.y = icon.maxY + dockGap
+        }
+
+        let margin: CGFloat = 10
+        origin.x = min(max(origin.x, screenFrame.minX + margin), screenFrame.maxX - panelSize.width - margin)
+        origin.y = min(max(origin.y, screenFrame.minY + margin), screenFrame.maxY - panelSize.height - margin)
+        return origin
+    }
+
+    /// Match real window aspect ratio so there are no giant gray letterbox bars inside cards.
+    private static func thumbnailSize(for bounds: CGRect, targetWidth: CGFloat) -> CGSize {
+        let w = max(1, bounds.width)
+        let h = max(1, bounds.height)
+        let aspect = min(max(h / w, 0.48), 0.92)
+        return CGSize(
+            width: targetWidth.rounded(.down),
+            height: (targetWidth * aspect).rounded(.down)
+        )
+    }
+
+    /// 9-slice stretchable rounded mask so NSVisualEffectView has clean transparent corners (macOS 14/15 fallback).
+    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let diameter = cornerRadius * 2 + 2
+        let size = NSSize(width: diameter, height: diameter)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
+            NSColor.black.setFill()
+            path.fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
+private final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Keeps thumbnailLayer strictly synchronized with Auto Layout bounds -> zero gray gap / clipping mismatch.
+private final class ThumbnailHostView: NSView {
+    let thumbnailLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        thumbnailLayer.contentsGravity = .resizeAspect
+        thumbnailLayer.magnificationFilter = .linear
+        thumbnailLayer.minificationFilter = .trilinear
+        thumbnailLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        thumbnailLayer.masksToBounds = true
+        layer?.addSublayer(thumbnailLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbnailLayer.frame = bounds
+        thumbnailLayer.contentsScale = window?.backingScaleFactor ?? 2.0
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Windows 11 Taskbar Style Thumbnail Card
+
+@MainActor
+private final class ThumbnailCardView: NSView {
+    static let cardPadding: CGFloat = 6
+
+    let windowInfo: PreviewWindowInfo
+    private let thumbHost = ThumbnailHostView()
+    var thumbnailLayer: CALayer { thumbHost.thumbnailLayer }
+
+    var onSelect: ((PreviewWindowInfo) -> Void)?
+    var onClose: ((PreviewWindowInfo) -> Void)?
+    var onMinimize: ((PreviewWindowInfo) -> Void)?
+
+    private let trafficLights = TrafficLightsView()
+    private let titleMarquee: MarqueeTitleView
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private let headerHeight: CGFloat = 22
+    private let headerToPreviewSpacing: CGFloat = 12
+
+    init(
+        window: PreviewWindowInfo,
+        appIcon: NSImage?,
+        cardWidth: CGFloat,
+        thumbnailSize: CGSize
+    ) {
+        self.windowInfo = window
+        self.titleMarquee = MarqueeTitleView(title: window.title)
+        let totalHeight = Self.cardPadding + 2 + headerHeight + headerToPreviewSpacing + thumbnailSize.height + Self.cardPadding
+        super.init(frame: CGRect(x: 0, y: 0, width: cardWidth, height: totalHeight))
+
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: cardWidth),
+            heightAnchor.constraint(equalToConstant: totalHeight)
+        ])
+
+        // Concentric corner radius: outer(16) - panelPadding(6) = inner(10).
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 0.5
+        updateCardHighlight(hovered: false, animated: false)
+
+        let iconView = NSImageView()
+        iconView.image = appIcon
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleMarquee.translatesAutoresizingMaskIntoConstraints = false
+
+        trafficLights.alphaValue = 0
+        trafficLights.onClose = { [weak self] in
+            guard let self else { return }
+            self.onClose?(self.windowInfo)
+        }
+        trafficLights.onMinimize = { [weak self] in
+            guard let self else { return }
+            self.onMinimize?(self.windowInfo)
+        }
+        trafficLights.translatesAutoresizingMaskIntoConstraints = false
+
+        thumbHost.translatesAutoresizingMaskIntoConstraints = false
+        if window.isMinimized {
+            let badge = NSTextField(labelWithString: "已最小化")
+            badge.font = .systemFont(ofSize: 10.5, weight: .medium)
+            badge.textColor = .secondaryLabelColor
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            thumbHost.addSubview(badge)
+            NSLayoutConstraint.activate([
+                badge.centerXAnchor.constraint(equalTo: thumbHost.centerXAnchor),
+                badge.centerYAnchor.constraint(equalTo: thumbHost.centerYAnchor)
+            ])
+        }
+
+        addSubview(iconView)
+        addSubview(titleMarquee)
+        addSubview(trafficLights)
+        addSubview(thumbHost)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding + 2),
+            iconView.topAnchor.constraint(equalTo: topAnchor, constant: Self.cardPadding + 2),
+            iconView.widthAnchor.constraint(equalToConstant: 18),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
+
+            trafficLights.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(Self.cardPadding + 2)),
+            trafficLights.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            trafficLights.widthAnchor.constraint(equalToConstant: 40),
+            trafficLights.heightAnchor.constraint(equalToConstant: 18),
+
+            titleMarquee.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            titleMarquee.trailingAnchor.constraint(equalTo: trafficLights.leadingAnchor, constant: -6),
+            titleMarquee.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            titleMarquee.heightAnchor.constraint(equalToConstant: 18),
+
+            thumbHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding),
+            thumbHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.cardPadding),
+            thumbHost.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: headerToPreviewSpacing),
+            thumbHost.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.cardPadding)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateCardHighlight(hovered: isHovered, animated: false)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateCardHighlight(hovered: true, animated: true)
+        titleMarquee.startScrollingIfNeeded()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateCardHighlight(hovered: false, animated: true)
+        titleMarquee.stopAndReset()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        if bounds.contains(loc) {
+            onSelect?(windowInfo)
+        }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        // Middle-click closes the window (Windows Taskbar muscle memory).
+        if event.buttonNumber == 2 {
+            let loc = convert(event.locationInWindow, from: nil)
+            if bounds.contains(loc) {
+                onClose?(windowInfo)
+            }
+        }
+    }
+
+    private func updateCardHighlight(hovered: Bool, animated: Bool) {
+        let bgColor = hovered
+            ? NSColor.labelColor.withAlphaComponent(0.06)
+            : NSColor.clear
+        let borderColor = hovered
+            ? NSColor.labelColor.withAlphaComponent(0.12)
+            : NSColor.clear
+
+        let apply = {
+            self.layer?.backgroundColor = bgColor.cgColor
+            self.layer?.borderColor = borderColor.cgColor
+            self.trafficLights.alphaValue = hovered ? 1.0 : 0.0
+        }
+
+        if animated && AppSettings.shared.animationsEnabled {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.allowsImplicitAnimation = true
+                apply()
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            apply()
+            CATransaction.commit()
+        }
+    }
+
+    @objc private func handleClose() {
+        onClose?(windowInfo)
+    }
+}
+
+/// Native macOS-style glossy red/yellow traffic light buttons (close + minimize/restore).
+private final class TrafficLightsView: NSView {
+    var onClose: (() -> Void)?
+    var onMinimize: (() -> Void)?
+
+    private let minDot = TrafficLightDot(
+        fill: NSColor(srgbRed: 0.996, green: 0.737, blue: 0.180, alpha: 1.0),
+        stroke: NSColor(srgbRed: 0.878, green: 0.616, blue: 0.090, alpha: 0.6),
+        symbol: "−"
+    )
+    private let closeDot = TrafficLightDot(
+        fill: NSColor(srgbRed: 1.000, green: 0.373, blue: 0.341, alpha: 1.0),
+        stroke: NSColor(srgbRed: 0.882, green: 0.251, blue: 0.216, alpha: 0.6),
+        symbol: "×"
+    )
+    private var trackingAreaRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        minDot.frame = NSRect(x: 0, y: 1, width: 16, height: 16)
+        closeDot.frame = NSRect(x: 23, y: 1, width: 16, height: 16)
+
+        minDot.onClick = { [weak self] in self?.onMinimize?() }
+        closeDot.onClick = { [weak self] in self?.onClose?() }
+
+        addSubview(minDot)
+        addSubview(closeDot)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        minDot.showSymbol(true)
+        closeDot.showSymbol(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        minDot.showSymbol(false)
+        closeDot.showSymbol(false)
+    }
+}
+
+private final class TrafficLightDot: NSView {
+    var onClick: (() -> Void)?
+    private let glyphLayer = CAShapeLayer()
+
+    init(fill: NSColor, stroke: NSColor, symbol: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = fill.cgColor
+        layer?.borderWidth = 0.5
+        layer?.borderColor = stroke.cgColor
+
+        let highlight = CAGradientLayer()
+        highlight.frame = bounds
+        highlight.cornerRadius = 8
+        highlight.colors = [
+            NSColor.white.withAlphaComponent(0.32).cgColor,
+            NSColor.clear.cgColor
+        ]
+        highlight.startPoint = CGPoint(x: 0.5, y: 1.0)
+        highlight.endPoint = CGPoint(x: 0.5, y: 0.25)
+        layer?.addSublayer(highlight)
+
+        // Draw crisp pixel-centered vector glyphs instead of NSTextField (avoids baseline drift).
+        let path = CGMutablePath()
+        let cx = bounds.midX
+        let cy = bounds.midY
+        if symbol == "−" {
+            path.move(to: CGPoint(x: cx - 3.8, y: cy))
+            path.addLine(to: CGPoint(x: cx + 3.8, y: cy))
+        } else {
+            let d: CGFloat = 3.2
+            path.move(to: CGPoint(x: cx - d, y: cy - d))
+            path.addLine(to: CGPoint(x: cx + d, y: cy + d))
+            path.move(to: CGPoint(x: cx - d, y: cy + d))
+            path.addLine(to: CGPoint(x: cx + d, y: cy - d))
+        }
+        glyphLayer.path = path
+        glyphLayer.strokeColor = NSColor.black.withAlphaComponent(0.60).cgColor
+        glyphLayer.lineWidth = 1.4
+        glyphLayer.lineCap = .round
+        glyphLayer.fillColor = nil
+        glyphLayer.opacity = 0
+        glyphLayer.frame = bounds
+        layer?.addSublayer(glyphLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func showSymbol(_ show: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glyphLayer.opacity = show ? 1.0 : 0.0
+        CATransaction.commit()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        if bounds.contains(loc) {
+            onClick?()
+        }
+    }
+}
+
+/// Zero-idle-overhead title view: truncates cleanly at rest, smoothly scrolls on hover only when overflowing.
+private final class MarqueeTitleView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    private var isScrolling = false
+
+    init(title: String) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+
+        label.stringValue = title
+        label.font = font
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.wantsLayer = true
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        guard !isScrolling else { return }
+        let labelHeight = label.intrinsicContentSize.height
+        let y = ((bounds.height - labelHeight) / 2).rounded()
+        label.frame = CGRect(x: 0, y: y, width: bounds.width, height: labelHeight)
+    }
+
+    func startScrollingIfNeeded() {
+        let fullWidth = label.intrinsicContentSize.width
+        let overflow = fullWidth - bounds.width
+        guard overflow > 4 else { return }
+
+        isScrolling = true
+        label.lineBreakMode = .byClipping
+        let labelHeight = label.intrinsicContentSize.height
+        let y = ((bounds.height - labelHeight) / 2).rounded()
+        label.frame = CGRect(x: 0, y: y, width: fullWidth + 8, height: labelHeight)
+
+        let animation = CABasicAnimation(keyPath: "position.x")
+        let baseX = label.layer?.position.x ?? 0
+        animation.fromValue = baseX
+        animation.toValue = baseX - overflow - 8
+        animation.duration = max(1.6, Double(overflow) / 36.0)
+        animation.beginTime = CACurrentMediaTime() + 0.25
+        animation.autoreverses = true
+        animation.repeatCount = .infinity
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        label.layer?.add(animation, forKey: "marqueeScroll")
+    }
+
+    func stopAndReset() {
+        guard isScrolling else { return }
+        isScrolling = false
+        label.layer?.removeAnimation(forKey: "marqueeScroll")
+        label.lineBreakMode = .byTruncatingTail
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+}
