@@ -32,6 +32,7 @@ final class AppSettings {
         static let animationsEnabled = "animationsEnabled"
         static let appearanceMode = "appearanceMode"
         static let glassStyle = "glassStyle"
+        static let clickToShowPreview = "clickToShowPreview"
     }
 
     var fps: Int32 {
@@ -106,5 +107,12 @@ final class AppSettings {
     var glassStyle: PreviewGlassStyle {
         get { PreviewGlassStyle(rawValue: defaults.integer(forKey: Keys.glassStyle)) ?? .regular }
         set { defaults.set(newValue.rawValue, forKey: Keys.glassStyle) }
+    }
+
+    var clickToShowPreview: Bool {
+        get {
+            defaults.object(forKey: Keys.clickToShowPreview) == nil ? true : defaults.bool(forKey: Keys.clickToShowPreview)
+        }
+        set { defaults.set(newValue, forKey: Keys.clickToShowPreview) }
     }
 }

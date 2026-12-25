@@ -23,14 +23,37 @@ private func dockSelectedChildrenCallback(
     }
 }
 
+private func dockClickEventTapCallback(
+    proxy _: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let watcher = Unmanaged<DockWatcher>.fromOpaque(userInfo).takeUnretainedValue()
+    return MainActor.assumeIsolated {
+        watcher.handleClickEvent(type: type, event: event)
+    }
+}
+
 @MainActor
 final class DockWatcher {
     var onHoverApp: ((HoveredDockApp) -> Void)?
+    var onClickMultiWindowApp: ((HoveredDockApp) -> Void)?
     var onLeaveDockAndPanel: (() -> Void)?
     /// Current preview panel frame in AppKit coordinates, queried when deciding whether to hide.
     var panelFrameProvider: (() -> CGRect?)?
     /// Current number of preview cards shown. Safe-triangle protection activates only when > 1.
     var windowCountProvider: (() -> Int)?
+
+    private static let syntheticEventMarker: Int64 = 0x4450_454B // "DPEK"
+    private let dragThreshold: CGFloat = 4.0
+
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
+    private var heldMouseDown: CGEvent?
+    private var heldMouseDownLocation: CGPoint = .zero
+    private var heldHoveredApp: HoveredDockApp?
 
     private let dockBundleID = "com.apple.dock"
     private var hoverDebounceInterval: TimeInterval { Double(AppSettings.shared.hoverDelayMs) / 1000.0 }
@@ -152,9 +175,150 @@ final class DockWatcher {
         self.axObserver = observer
         self.dockListElement = listElement
         self.dockPID = pid
+        setupEventTapIfNeeded()
+    }
+
+    private func setupEventTapIfNeeded() {
+        guard eventTap == nil, AXIsProcessTrusted() else { return }
+        let mask: CGEventMask = (1 << CGEventType.leftMouseDown.rawValue)
+            | (1 << CGEventType.leftMouseDragged.rawValue)
+            | (1 << CGEventType.leftMouseUp.rawValue)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: dockClickEventTapCallback,
+            userInfo: context
+        ) else { return }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        eventTapSource = source
+    }
+
+    private func teardownEventTap() {
+        heldMouseDown = nil
+        heldHoveredApp = nil
+        if let source = eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        eventTapSource = nil
+        eventTap = nil
+    }
+
+    fileprivate func handleClickEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Ignore our own replayed events.
+        if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventMarker {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard AppSettings.shared.clickToShowPreview else {
+            replayHeldMouseDownIfNeeded()
+            return Unmanaged.passUnretained(event)
+        }
+
+        switch type {
+        case .leftMouseDown:
+            heldMouseDown = nil
+            heldHoveredApp = nil
+
+            // Skip immediately if modifiers are pressed (preserve Cmd+click reveal in Finder, etc.).
+            let blockedMods: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            if !event.flags.intersection(blockedMods).isEmpty {
+                return Unmanaged.passUnretained(event)
+            }
+
+            // Fast reject: ignore clicks outside the Dock list rectangle (zero overhead on normal clicks).
+            guard let list = dockListElement,
+                  let listRectAX = Self.frame(of: list),
+                  listRectAX.insetBy(dx: -4, dy: -4).contains(event.location)
+            else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            guard let selected = selectedDockItem(),
+                  Self.subrole(of: selected) == "AXApplicationDockItem",
+                  let app = resolveRunningApplication(for: selected),
+                  let iconFrameAX = Self.frame(of: selected),
+                  iconFrameAX.insetBy(dx: -4, dy: -4).contains(event.location)
+            else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            let windows = WindowFinder.windows(for: app)
+            guard windows.count >= 2 else {
+                return Unmanaged.passUnretained(event)
+            }
+
+            let position = PrivateAPIs.dockPosition()
+            let iconFrame = Self.convertAXRectToAppKit(iconFrameAX)
+            let screen = Self.screenContaining(rect: iconFrame) ?? NSScreen.main ?? NSScreen.screens[0]
+
+            heldMouseDown = event.copy()
+            heldMouseDownLocation = event.location
+            heldHoveredApp = HoveredDockApp(app: app, iconFrame: iconFrame, dockPosition: position, screen: screen)
+            return nil
+
+        case .leftMouseDragged:
+            guard heldMouseDown != nil else {
+                return Unmanaged.passUnretained(event)
+            }
+            let dx = event.location.x - heldMouseDownLocation.x
+            let dy = event.location.y - heldMouseDownLocation.y
+            if hypot(dx, dy) >= dragThreshold {
+                // User is dragging the Dock icon -> replay original mouseDown so macOS handles reordering normally.
+                replayHeldMouseDownIfNeeded()
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .leftMouseUp:
+            guard let hovered = heldHoveredApp else {
+                return Unmanaged.passUnretained(event)
+            }
+            heldMouseDown = nil
+            heldHoveredApp = nil
+            hoverWorkItem?.cancel()
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lastHoveredPID = hovered.app.processIdentifier
+                self.activeDockItemFrame = hovered.iconFrame
+                self.activeDockPosition = hovered.dockPosition
+                self.refreshCachedDockListFrame()
+                self.onClickMultiWindowApp?(hovered)
+            }
+            return nil
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func replayHeldMouseDownIfNeeded() {
+        guard let mouseDown = heldMouseDown else { return }
+        heldMouseDown = nil
+        heldHoveredApp = nil
+        mouseDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+        mouseDown.post(tap: .cgSessionEventTap)
     }
 
     private func teardownObserver() {
+        teardownEventTap()
         if let observer = axObserver, let list = dockListElement {
             AXObserverRemoveNotification(observer, list, kAXSelectedChildrenChangedNotification as CFString)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)

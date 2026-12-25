@@ -18,6 +18,7 @@ final class SettingsWindowController: NSWindowController {
     private let glassStylePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let animationSwitch = NSSwitch()
     private let placeholderSwitch = NSSwitch()
+    private let clickPreviewSwitch = NSSwitch()
 
     private let axBadge = PermissionBadgeView()
     private let screenBadge = PermissionBadgeView()
@@ -97,11 +98,15 @@ final class SettingsWindowController: NSWindowController {
         root.setCustomSpacing(18, after: header)
 
         // Group 1: 预览
+        clickPreviewSwitch.target = self
+        clickPreviewSwitch.action = #selector(clickPreviewChanged)
+
         let previewCard = makeGroupCard(rows: [
             makeRow(symbol: "speedometer", title: "动态帧率", control: configureFPSControl()),
             makeRow(symbol: "timer", title: "悬停延迟", control: configureHoverControl()),
             makeRow(symbol: "arrow.up.left.and.arrow.down.right", title: "预览大小", control: configureSizeSlider()),
-            makeRow(symbol: "rectangle.grid.2x2", title: "尺寸模式", control: configureSizeModeControl())
+            makeRow(symbol: "rectangle.grid.2x2", title: "尺寸模式", control: configureSizeModeControl()),
+            makeRow(symbol: "cursorarrow.click.2", title: "点击弹出预览", subtitle: "多窗口应用点击 Dock 图标时显示预览", control: clickPreviewSwitch)
         ])
         root.addArrangedSubview(makeSectionLabel("预览"))
         root.addArrangedSubview(previewCard)
@@ -468,6 +473,7 @@ final class SettingsWindowController: NSWindowController {
         glassStylePopup.selectItem(at: settings.glassStyle.rawValue)
         animationSwitch.state = settings.animationsEnabled ? .on : .off
         placeholderSwitch.state = settings.usePrivatePlaceholder ? .on : .off
+        clickPreviewSwitch.state = settings.clickToShowPreview ? .on : .off
     }
 
     private func updatePermissionLabels() {
@@ -514,6 +520,10 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func placeholderChanged() {
         AppSettings.shared.usePrivatePlaceholder = (placeholderSwitch.state == .on)
+    }
+
+    @objc private func clickPreviewChanged() {
+        AppSettings.shared.clickToShowPreview = (clickPreviewSwitch.state == .on)
     }
 
     @objc private func openAccessibility() {

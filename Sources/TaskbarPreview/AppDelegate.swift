@@ -32,6 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleHover(hovered)
         }
 
+        dockWatcher.onClickMultiWindowApp = { [weak self] hovered in
+            self?.handleHover(hovered)
+        }
+
         dockWatcher.onLeaveDockAndPanel = { [weak self] in
             self?.dismissPreview()
         }
