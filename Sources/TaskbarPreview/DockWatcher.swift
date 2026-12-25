@@ -1,5 +1,6 @@
 import ApplicationServices
 import Cocoa
+import QuartzCore
 
 struct HoveredDockApp {
     let app: NSRunningApplication
@@ -46,6 +47,9 @@ final class DockWatcher {
     private var activeDockItemFrame: CGRect?
     private var cachedDockListFrame: CGRect?
     private var activeDockPosition: DockPosition = .bottom
+    private var lastPointerLocation: CGPoint?
+    private var lastPointerTimestamp: TimeInterval = 0
+    private var lastTowardPanelTime: TimeInterval = 0
 
     // Mouse monitors exist ONLY while the preview panel is active -> 0% idle overhead.
     private var globalMouseMonitor: Any?
@@ -98,6 +102,8 @@ final class DockWatcher {
         lastHoveredPID = nil
         activeDockItemFrame = nil
         cachedDockListFrame = nil
+        lastPointerLocation = nil
+        lastTowardPanelTime = 0
     }
 
     private func refreshCachedDockListFrame() {
@@ -201,15 +207,18 @@ final class DockWatcher {
 
         // Determine hover / cross-icon switch delay.
         // - Single-window previews sit directly above the icon -> keep snappy switching.
-        // - Multi-window previews expand wide -> raise debounce and apply Safe Triangle diagonal-aiming protection.
+        // - Multi-window previews expand wide -> if pointer is inside the wide Safe Trapezoid
+        //   AND recently moving toward the panel, lock hard (wait 0.55s idle on new icon before switching).
         let delay: TimeInterval
         let isSwitching = (lastHoveredPID != nil && lastHoveredPID != app.processIdentifier && panelFrameProvider?() != nil)
         if isSwitching {
             let count = windowCountProvider?() ?? 0
-            if count > 1, isPointInsideSafeTriangle(DockObserverMath.mouseLocation(), panelFrame: panelFrameProvider?()) {
-                delay = 0.34
+            let now = CACurrentMediaTime()
+            let movingTowardRecently = (now - lastTowardPanelTime) < 0.35
+            if count > 1, isPointInsideSafeZoneCone(DockObserverMath.mouseLocation(), panelFrame: panelFrameProvider?(), windowCount: count) {
+                delay = movingTowardRecently ? 0.65 : 0.42
             } else if count > 1 {
-                delay = max(hoverDebounceInterval, 0.18)
+                delay = max(hoverDebounceInterval, 0.22)
             } else {
                 delay = max(hoverDebounceInterval, 0.08)
             }
@@ -242,11 +251,38 @@ final class DockWatcher {
         }
 
         let loc = NSEvent.mouseLocation
+        trackPointerDirection(loc)
         if isPointerInSafeZone(loc) {
             hideWorkItem?.cancel()
             hideWorkItem = nil
         } else {
             scheduleHideIfOutside()
+        }
+    }
+
+    private func trackPointerDirection(_ loc: CGPoint) {
+        let now = CACurrentMediaTime()
+        defer {
+            lastPointerLocation = loc
+            lastPointerTimestamp = now
+        }
+        guard let prev = lastPointerLocation else { return }
+        let dx = loc.x - prev.x
+        let dy = loc.y - prev.y
+        let towardPanel: Bool
+        switch activeDockPosition {
+        case .left: towardPanel = dx > 0.5
+        case .right: towardPanel = dx < -0.5
+        case .top: towardPanel = dy < -0.5
+        case .bottom, .unknown: towardPanel = dy > 0.5
+        }
+        if towardPanel {
+            lastTowardPanelTime = now
+            // Cancel any pending accidental icon-switch timer while actively aiming toward the preview strip.
+            if let count = windowCountProvider?(), count > 1,
+               isPointInsideSafeZoneCone(loc, panelFrame: panelFrameProvider?(), windowCount: count) {
+                hoverWorkItem?.cancel()
+            }
         }
     }
 
@@ -272,26 +308,42 @@ final class DockWatcher {
         return false
     }
 
-    private func isPointInsideSafeTriangle(_ point: CGPoint, panelFrame: CGRect?) -> Bool {
+    /// Extra-wide Safe Trapezoid aiming zone scaled by panel width & window count so diagonal moves
+    /// across 1-3 neighboring icons toward outer preview cards stay locked.
+    private func isPointInsideSafeZoneCone(_ point: CGPoint, panelFrame: CGRect?, windowCount: Int) -> Bool {
         guard let panelFrame, let iconFrame = activeDockItemFrame else { return false }
-        let apex = CGPoint(x: iconFrame.midX, y: iconFrame.midY)
-        let cornerA: CGPoint
-        let cornerB: CGPoint
+        let span = activeDockPosition == .left || activeDockPosition == .right ? panelFrame.height : panelFrame.width
+        let basePad = max(iconFrame.width * 1.2, min(span * 0.35, 220))
+        let panelPad = max(36, min(80, CGFloat(windowCount) * 14))
+
+        let p1: CGPoint
+        let p2: CGPoint
+        let p3: CGPoint
+        let p4: CGPoint
         switch activeDockPosition {
         case .left:
-            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.minY)
-            cornerB = CGPoint(x: panelFrame.minX, y: panelFrame.maxY)
+            p1 = CGPoint(x: iconFrame.midX, y: iconFrame.minY - basePad)
+            p2 = CGPoint(x: iconFrame.midX, y: iconFrame.maxY + basePad)
+            p3 = CGPoint(x: panelFrame.minX, y: panelFrame.maxY + panelPad)
+            p4 = CGPoint(x: panelFrame.minX, y: panelFrame.minY - panelPad)
         case .right:
-            cornerA = CGPoint(x: panelFrame.maxX, y: panelFrame.minY)
-            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.maxY)
+            p1 = CGPoint(x: iconFrame.midX, y: iconFrame.minY - basePad)
+            p2 = CGPoint(x: iconFrame.midX, y: iconFrame.maxY + basePad)
+            p3 = CGPoint(x: panelFrame.maxX, y: panelFrame.maxY + panelPad)
+            p4 = CGPoint(x: panelFrame.maxX, y: panelFrame.minY - panelPad)
         case .top:
-            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.maxY)
-            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.maxY)
+            p1 = CGPoint(x: iconFrame.minX - basePad, y: iconFrame.midY)
+            p2 = CGPoint(x: iconFrame.maxX + basePad, y: iconFrame.midY)
+            p3 = CGPoint(x: panelFrame.maxX + panelPad, y: panelFrame.maxY)
+            p4 = CGPoint(x: panelFrame.minX - panelPad, y: panelFrame.maxY)
         case .bottom, .unknown:
-            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.minY)
-            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.minY)
+            p1 = CGPoint(x: iconFrame.minX - basePad, y: iconFrame.midY)
+            p2 = CGPoint(x: iconFrame.maxX + basePad, y: iconFrame.midY)
+            p3 = CGPoint(x: panelFrame.maxX + panelPad, y: panelFrame.minY)
+            p4 = CGPoint(x: panelFrame.minX - panelPad, y: panelFrame.minY)
         }
-        return DockObserverMath.point(point, inTriangle: apex, cornerA, cornerB)
+        return DockObserverMath.point(point, inTriangle: p1, p2, p3)
+            || DockObserverMath.point(point, inTriangle: p1, p3, p4)
     }
 
     private func scheduleHideIfOutside() {

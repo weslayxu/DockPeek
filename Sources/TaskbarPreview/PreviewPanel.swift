@@ -15,9 +15,9 @@ final class PreviewPanel: NSPanel {
     private var glassHost: NSView?
     private var visualEffectFallback: NSVisualEffectView?
 
-    private let cornerRadius: CGFloat = 16
-    private let panelPadding: CGFloat = 6
-    private let cardSpacing: CGFloat = 6
+    private let cornerRadius: CGFloat = 18
+    private let panelPadding: CGFloat = 8
+    private let cardSpacing: CGFloat = 8
     private let maxPanelWidthRatio: CGFloat = 0.88
     /// Leave comfortable clearance above the Dock so macOS's native tooltip bubble renders cleanly without clipping.
     private let dockGap: CGFloat = 38
@@ -486,7 +486,7 @@ private final class ThumbnailHostView: NSView {
 
 @MainActor
 private final class ThumbnailCardView: NSView {
-    static let cardPadding: CGFloat = 6
+    static let cardPadding: CGFloat = 10
 
     let windowInfo: PreviewWindowInfo
     private let thumbHost = ThumbnailHostView()
@@ -512,7 +512,7 @@ private final class ThumbnailCardView: NSView {
         self.windowInfo = window
         self.titleMarquee = MarqueeTitleView(title: window.title)
         let indicatorExtra: CGFloat = hasMultipleWindows ? 6 : 0
-        let totalHeight = Self.cardPadding + 2 + headerHeight + headerToPreviewSpacing + thumbnailSize.height + Self.cardPadding + indicatorExtra
+        let totalHeight = Self.cardPadding + headerHeight + headerToPreviewSpacing + thumbnailSize.height + Self.cardPadding + indicatorExtra
         super.init(frame: CGRect(x: 0, y: 0, width: cardWidth, height: totalHeight))
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -521,7 +521,7 @@ private final class ThumbnailCardView: NSView {
             heightAnchor.constraint(equalToConstant: totalHeight)
         ])
 
-        // Concentric corner radius: outer(16) - panelPadding(6) = inner(10).
+        // Concentric corner radius: outer(18) - panelPadding(8) = inner(10).
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.borderWidth = 0.5
@@ -575,12 +575,12 @@ private final class ThumbnailCardView: NSView {
         }
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding + 2),
-            iconView.topAnchor.constraint(equalTo: topAnchor, constant: Self.cardPadding + 2),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding),
+            iconView.topAnchor.constraint(equalTo: topAnchor, constant: Self.cardPadding),
             iconView.widthAnchor.constraint(equalToConstant: 18),
             iconView.heightAnchor.constraint(equalToConstant: 18),
 
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(Self.cardPadding + 2)),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.cardPadding),
             closeButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 16),
             closeButton.heightAnchor.constraint(equalToConstant: 16),
