@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return self.previewPanel.frame
         }
 
+        dockWatcher.windowCountProvider = { [weak self] in
+            self?.previewPanel.currentWindowCount ?? 0
+        }
+
         dockWatcher.onHoverApp = { [weak self] hovered in
             self?.handleHover(hovered)
         }

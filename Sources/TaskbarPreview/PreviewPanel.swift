@@ -10,6 +10,7 @@ final class PreviewPanel: NSPanel {
     private let scrollView = NSScrollView()
     private let stackView = NSStackView()
     private var cards: [CGWindowID: ThumbnailCardView] = [:]
+    var currentWindowCount: Int { cards.count }
 
     private var glassHost: NSView?
     private var visualEffectFallback: NSVisualEffectView?
@@ -230,7 +231,8 @@ final class PreviewPanel: NSPanel {
                 window: window,
                 appIcon: icon,
                 cardWidth: cardWidth,
-                thumbnailSize: thumbSize
+                thumbnailSize: thumbSize,
+                hasMultipleWindows: windows.count > 1
             )
             card.onSelect = { [weak self] info in
                 self?.onWindowActivated?(info)
@@ -239,11 +241,6 @@ final class PreviewPanel: NSPanel {
                 if WindowFinder.close(window: info) {
                     self?.removeCard(windowID: info.id)
                     self?.onWindowClosed?(info.id)
-                }
-            }
-            card.onMinimize = { [weak self] info in
-                if WindowFinder.toggleMinimize(window: info) {
-                    self?.onWindowActivated?(info)
                 }
             }
             cards[window.id] = card
@@ -497,9 +494,8 @@ private final class ThumbnailCardView: NSView {
 
     var onSelect: ((PreviewWindowInfo) -> Void)?
     var onClose: ((PreviewWindowInfo) -> Void)?
-    var onMinimize: ((PreviewWindowInfo) -> Void)?
 
-    private let trafficLights = TrafficLightsView()
+    private let closeButton = CloseLightButton()
     private let titleMarquee: MarqueeTitleView
     private var trackingAreaRef: NSTrackingArea?
     private var isHovered = false
@@ -510,11 +506,13 @@ private final class ThumbnailCardView: NSView {
         window: PreviewWindowInfo,
         appIcon: NSImage?,
         cardWidth: CGFloat,
-        thumbnailSize: CGSize
+        thumbnailSize: CGSize,
+        hasMultipleWindows: Bool
     ) {
         self.windowInfo = window
         self.titleMarquee = MarqueeTitleView(title: window.title)
-        let totalHeight = Self.cardPadding + 2 + headerHeight + headerToPreviewSpacing + thumbnailSize.height + Self.cardPadding
+        let indicatorExtra: CGFloat = hasMultipleWindows ? 6 : 0
+        let totalHeight = Self.cardPadding + 2 + headerHeight + headerToPreviewSpacing + thumbnailSize.height + Self.cardPadding + indicatorExtra
         super.init(frame: CGRect(x: 0, y: 0, width: cardWidth, height: totalHeight))
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -536,16 +534,12 @@ private final class ThumbnailCardView: NSView {
 
         titleMarquee.translatesAutoresizingMaskIntoConstraints = false
 
-        trafficLights.alphaValue = 0
-        trafficLights.onClose = { [weak self] in
+        closeButton.alphaValue = 0
+        closeButton.onClick = { [weak self] in
             guard let self else { return }
             self.onClose?(self.windowInfo)
         }
-        trafficLights.onMinimize = { [weak self] in
-            guard let self else { return }
-            self.onMinimize?(self.windowInfo)
-        }
-        trafficLights.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
 
         thumbHost.translatesAutoresizingMaskIntoConstraints = false
         if window.isMinimized {
@@ -562,8 +556,23 @@ private final class ThumbnailCardView: NSView {
 
         addSubview(iconView)
         addSubview(titleMarquee)
-        addSubview(trafficLights)
+        addSubview(closeButton)
         addSubview(thumbHost)
+
+        if hasMultipleWindows && window.isFocused {
+            let pill = NSView()
+            pill.wantsLayer = true
+            pill.layer?.cornerRadius = 1.5
+            pill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.9).cgColor
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(pill)
+            NSLayoutConstraint.activate([
+                pill.centerXAnchor.constraint(equalTo: centerXAnchor),
+                pill.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+                pill.widthAnchor.constraint(equalToConstant: 24),
+                pill.heightAnchor.constraint(equalToConstant: 3)
+            ])
+        }
 
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding + 2),
@@ -571,20 +580,20 @@ private final class ThumbnailCardView: NSView {
             iconView.widthAnchor.constraint(equalToConstant: 18),
             iconView.heightAnchor.constraint(equalToConstant: 18),
 
-            trafficLights.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(Self.cardPadding + 2)),
-            trafficLights.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
-            trafficLights.widthAnchor.constraint(equalToConstant: 40),
-            trafficLights.heightAnchor.constraint(equalToConstant: 18),
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(Self.cardPadding + 2)),
+            closeButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 16),
+            closeButton.heightAnchor.constraint(equalToConstant: 16),
 
             titleMarquee.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
-            titleMarquee.trailingAnchor.constraint(equalTo: trafficLights.leadingAnchor, constant: -6),
+            titleMarquee.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
             titleMarquee.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
             titleMarquee.heightAnchor.constraint(equalToConstant: 18),
 
             thumbHost.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.cardPadding),
             thumbHost.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.cardPadding),
             thumbHost.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: headerToPreviewSpacing),
-            thumbHost.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.cardPadding)
+            thumbHost.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -(Self.cardPadding + indicatorExtra))
         ])
     }
 
@@ -642,17 +651,21 @@ private final class ThumbnailCardView: NSView {
     }
 
     private func updateCardHighlight(hovered: Bool, animated: Bool) {
+        let accent = NSColor.controlAccentColor
         let bgColor = hovered
-            ? NSColor.labelColor.withAlphaComponent(0.06)
+            ? accent.withAlphaComponent(0.14)
             : NSColor.clear
         let borderColor = hovered
-            ? NSColor.labelColor.withAlphaComponent(0.12)
+            ? accent.withAlphaComponent(0.85)
             : NSColor.clear
+        let borderWidth: CGFloat = hovered ? 1.5 : 0.5
 
         let apply = {
             self.layer?.backgroundColor = bgColor.cgColor
             self.layer?.borderColor = borderColor.cgColor
-            self.trafficLights.alphaValue = hovered ? 1.0 : 0.0
+            self.layer?.borderWidth = borderWidth
+            self.closeButton.alphaValue = hovered ? 1.0 : 0.0
+            self.titleMarquee.setHighlighted(hovered)
         }
 
         if animated && AppSettings.shared.animationsEnabled {
@@ -674,33 +687,48 @@ private final class ThumbnailCardView: NSView {
     }
 }
 
-/// Native macOS-style glossy red/yellow traffic light buttons (close + minimize/restore).
-private final class TrafficLightsView: NSView {
-    var onClose: (() -> Void)?
-    var onMinimize: (() -> Void)?
-
-    private let minDot = TrafficLightDot(
-        fill: NSColor(srgbRed: 0.996, green: 0.737, blue: 0.180, alpha: 1.0),
-        stroke: NSColor(srgbRed: 0.878, green: 0.616, blue: 0.090, alpha: 0.6),
-        symbol: "−"
-    )
-    private let closeDot = TrafficLightDot(
-        fill: NSColor(srgbRed: 1.000, green: 0.373, blue: 0.341, alpha: 1.0),
-        stroke: NSColor(srgbRed: 0.882, green: 0.251, blue: 0.216, alpha: 0.6),
-        symbol: "×"
-    )
+/// Native macOS-style glossy red close button with centered vector × glyph on hover.
+private final class CloseLightButton: NSView {
+    var onClick: (() -> Void)?
+    private let glyphLayer = CAShapeLayer()
     private var trackingAreaRef: NSTrackingArea?
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        minDot.frame = NSRect(x: 0, y: 1, width: 16, height: 16)
-        closeDot.frame = NSRect(x: 23, y: 1, width: 16, height: 16)
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = NSColor(srgbRed: 1.000, green: 0.373, blue: 0.341, alpha: 1.0).cgColor
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor(srgbRed: 0.882, green: 0.251, blue: 0.216, alpha: 0.6).cgColor
 
-        minDot.onClick = { [weak self] in self?.onMinimize?() }
-        closeDot.onClick = { [weak self] in self?.onClose?() }
+        let highlight = CAGradientLayer()
+        highlight.frame = bounds
+        highlight.cornerRadius = 8
+        highlight.colors = [
+            NSColor.white.withAlphaComponent(0.32).cgColor,
+            NSColor.clear.cgColor
+        ]
+        highlight.startPoint = CGPoint(x: 0.5, y: 1.0)
+        highlight.endPoint = CGPoint(x: 0.5, y: 0.25)
+        layer?.addSublayer(highlight)
 
-        addSubview(minDot)
-        addSubview(closeDot)
+        let path = CGMutablePath()
+        let cx = bounds.midX
+        let cy = bounds.midY
+        let d: CGFloat = 3.2
+        path.move(to: CGPoint(x: cx - d, y: cy - d))
+        path.addLine(to: CGPoint(x: cx + d, y: cy + d))
+        path.move(to: CGPoint(x: cx - d, y: cy + d))
+        path.addLine(to: CGPoint(x: cx + d, y: cy - d))
+
+        glyphLayer.path = path
+        glyphLayer.strokeColor = NSColor.black.withAlphaComponent(0.60).cgColor
+        glyphLayer.lineWidth = 1.4
+        glyphLayer.lineCap = .round
+        glyphLayer.fillColor = nil
+        glyphLayer.opacity = 0
+        glyphLayer.frame = bounds
+        layer?.addSublayer(glyphLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -723,71 +751,16 @@ private final class TrafficLightsView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        minDot.showSymbol(true)
-        closeDot.showSymbol(true)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glyphLayer.opacity = 1.0
+        CATransaction.commit()
     }
 
     override func mouseExited(with event: NSEvent) {
-        minDot.showSymbol(false)
-        closeDot.showSymbol(false)
-    }
-}
-
-private final class TrafficLightDot: NSView {
-    var onClick: (() -> Void)?
-    private let glyphLayer = CAShapeLayer()
-
-    init(fill: NSColor, stroke: NSColor, symbol: String) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.backgroundColor = fill.cgColor
-        layer?.borderWidth = 0.5
-        layer?.borderColor = stroke.cgColor
-
-        let highlight = CAGradientLayer()
-        highlight.frame = bounds
-        highlight.cornerRadius = 8
-        highlight.colors = [
-            NSColor.white.withAlphaComponent(0.32).cgColor,
-            NSColor.clear.cgColor
-        ]
-        highlight.startPoint = CGPoint(x: 0.5, y: 1.0)
-        highlight.endPoint = CGPoint(x: 0.5, y: 0.25)
-        layer?.addSublayer(highlight)
-
-        // Draw crisp pixel-centered vector glyphs instead of NSTextField (avoids baseline drift).
-        let path = CGMutablePath()
-        let cx = bounds.midX
-        let cy = bounds.midY
-        if symbol == "−" {
-            path.move(to: CGPoint(x: cx - 3.8, y: cy))
-            path.addLine(to: CGPoint(x: cx + 3.8, y: cy))
-        } else {
-            let d: CGFloat = 3.2
-            path.move(to: CGPoint(x: cx - d, y: cy - d))
-            path.addLine(to: CGPoint(x: cx + d, y: cy + d))
-            path.move(to: CGPoint(x: cx - d, y: cy + d))
-            path.addLine(to: CGPoint(x: cx + d, y: cy - d))
-        }
-        glyphLayer.path = path
-        glyphLayer.strokeColor = NSColor.black.withAlphaComponent(0.60).cgColor
-        glyphLayer.lineWidth = 1.4
-        glyphLayer.lineCap = .round
-        glyphLayer.fillColor = nil
-        glyphLayer.opacity = 0
-        glyphLayer.frame = bounds
-        layer?.addSublayer(glyphLayer)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func showSymbol(_ show: Bool) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        glyphLayer.opacity = show ? 1.0 : 0.0
+        glyphLayer.opacity = 0.0
         CATransaction.commit()
     }
 
@@ -802,7 +775,8 @@ private final class TrafficLightDot: NSView {
 /// Zero-idle-overhead title view: truncates cleanly at rest, smoothly scrolls on hover only when overflowing.
 private final class MarqueeTitleView: NSView {
     private let label = NSTextField(labelWithString: "")
-    private let font = NSFont.systemFont(ofSize: 13, weight: .medium)
+    private let normalFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    private let highlightedFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     private var isScrolling = false
 
     init(title: String) {
@@ -811,12 +785,17 @@ private final class MarqueeTitleView: NSView {
         layer?.masksToBounds = true
 
         label.stringValue = title
-        label.font = font
+        label.font = normalFont
         label.textColor = .labelColor
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.wantsLayer = true
         addSubview(label)
+    }
+
+    func setHighlighted(_ highlighted: Bool) {
+        label.font = highlighted ? highlightedFont : normalFont
+        label.textColor = highlighted ? .labelColor : .secondaryLabelColor
     }
 
     required init?(coder: NSCoder) {

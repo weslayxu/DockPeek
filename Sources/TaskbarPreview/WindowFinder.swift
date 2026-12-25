@@ -10,6 +10,7 @@ struct PreviewWindowInfo {
     let axElement: AXUIElement?
     let isMinimized: Bool
     let isOnActiveSpace: Bool
+    let isFocused: Bool
 }
 
 enum WindowFinder {
@@ -17,7 +18,9 @@ enum WindowFinder {
 
     static func windows(for app: NSRunningApplication) -> [PreviewWindowInfo] {
         let pid = app.processIdentifier
-        let axMap = axWindowMap(for: pid)
+        let axInfo = axWindowInfo(for: pid)
+        let axMap = axInfo.entries
+        let focusedID = axInfo.focusedWindowID
         let activeSpaces = PrivateAPIs.activeSpaceIDs()
 
         guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -61,8 +64,14 @@ enum WindowFinder {
                 ?? app.localizedName
                 ?? "Window"
 
-            let spaces = PrivateAPIs.spaces(for: windowID)
-            let isOnActiveSpace = spaces.isEmpty || !activeSpaces.isDisjoint(with: spaces)
+            // Skip per-window CGS Space IPC for windows already confirmed on-screen (always on an active Space).
+            let isOnActiveSpace: Bool
+            if isOnScreen {
+                isOnActiveSpace = true
+            } else {
+                let spaces = PrivateAPIs.spaces(for: windowID)
+                isOnActiveSpace = spaces.isEmpty || !activeSpaces.isDisjoint(with: spaces)
+            }
 
             let info = PreviewWindowInfo(
                 id: windowID,
@@ -72,7 +81,8 @@ enum WindowFinder {
                 bounds: bounds,
                 axElement: axEntry?.element,
                 isMinimized: axEntry?.isMinimized ?? false,
-                isOnActiveSpace: isOnActiveSpace
+                isOnActiveSpace: isOnActiveSpace,
+                isFocused: focusedID != nil && windowID == focusedID
             )
 
             if isStandardLayer {
@@ -124,24 +134,44 @@ enum WindowFinder {
         return AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success
     }
 
-    static func toggleMinimize(window: PreviewWindowInfo) -> Bool {
-        guard let ax = window.axElement else { return false }
-        let target: CFBoolean = window.isMinimized ? kCFBooleanFalse : kCFBooleanTrue
-        return AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, target) == .success
-    }
-
     private struct AXWindowEntry {
         let element: AXUIElement
         let title: String?
         let isMinimized: Bool
     }
 
-    private static func axWindowMap(for pid: pid_t) -> [CGWindowID: AXWindowEntry] {
+    private struct AXWindowScan {
+        let entries: [CGWindowID: AXWindowEntry]
+        let focusedWindowID: CGWindowID?
+    }
+
+    private static func axWindowInfo(for pid: pid_t) -> AXWindowScan {
         let appElement = AXUIElementCreateApplication(pid)
+
+        var focusedID: CGWindowID?
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let focusedRef {
+            var wid: CGWindowID = 0
+            if _AXUIElementGetWindow(focusedRef as! AXUIElement, &wid) == .success, wid != 0 {
+                focusedID = wid
+            }
+        }
+        if focusedID == nil {
+            var mainRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+               let mainRef {
+                var wid: CGWindowID = 0
+                if _AXUIElementGetWindow(mainRef as! AXUIElement, &wid) == .success, wid != 0 {
+                    focusedID = wid
+                }
+            }
+        }
+
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let elements = windowsRef as? [AXUIElement]
-        else { return [:] }
+        else { return AXWindowScan(entries: [:], focusedWindowID: focusedID) }
 
         var map: [CGWindowID: AXWindowEntry] = [:]
         for element in elements {
@@ -167,6 +197,6 @@ enum WindowFinder {
 
             map[wid] = AXWindowEntry(element: element, title: title, isMinimized: isMinimized)
         }
-        return map
+        return AXWindowScan(entries: map, focusedWindowID: focusedID)
     }
 }

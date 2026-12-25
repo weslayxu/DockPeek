@@ -11,6 +11,12 @@ import ScreenCaptureKit
 final class LiveCaptureManager {
     private var streams: [CGWindowID: WindowStreamSession] = [:]
     private var generation: UInt64 = 0
+    private var startTask: Task<Void, Never>?
+
+    // Short TTL cache avoids expensive cross-process full-window-list enumeration during quick Dock sweeps.
+    private var cachedContent: SCShareableContent?
+    private var cachedContentTime: Date = .distantPast
+    private let contentCacheTTL: TimeInterval = 2.0
 
     func start(
         targets: [(window: PreviewWindowInfo, layer: CALayer, targetPointSize: CGSize)],
@@ -35,22 +41,22 @@ final class LiveCaptureManager {
             }
         }
 
-        // Step 2: Spin up 15fps IOSurface-backed SCStreams for non-minimized windows.
-        Task { [weak self] in
+        // Step 2: Spin up IOSurface-backed SCStreams for non-minimized windows.
+        startTask = Task { [weak self] in
             guard let self else { return }
-            let content: SCShareableContent
-            do {
-                content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            } catch {
+            let neededIDs = Set(targets.filter { !$0.window.isMinimized }.map { $0.window.id })
+            guard !neededIDs.isEmpty else { return }
+
+            guard let content = await self.fetchShareableContent(requiring: neededIDs) else {
                 return
             }
 
-            guard self.generation == currentGen else { return }
+            guard !Task.isCancelled, self.generation == currentGen else { return }
 
             let scMap = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
 
             for target in targets {
-                guard self.generation == currentGen else { return }
+                guard !Task.isCancelled, self.generation == currentGen else { return }
                 guard !target.window.isMinimized,
                       let scWindow = scMap[target.window.id],
                       scWindow.frame.width > 1,
@@ -81,6 +87,22 @@ final class LiveCaptureManager {
         }
     }
 
+    private func fetchShareableContent(requiring windowIDs: Set<CGWindowID>) async -> SCShareableContent? {
+        if let cached = cachedContent,
+           Date().timeIntervalSince(cachedContentTime) <= contentCacheTTL {
+            let cachedIDs = Set(cached.windows.map(\.windowID))
+            if windowIDs.isSubset(of: cachedIDs) {
+                return cached
+            }
+        }
+        guard let fresh = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else {
+            return cachedContent
+        }
+        cachedContent = fresh
+        cachedContentTime = Date()
+        return fresh
+    }
+
     func stop(windowID: CGWindowID) {
         if let session = streams.removeValue(forKey: windowID) {
             Task { await session.stop() }
@@ -89,6 +111,8 @@ final class LiveCaptureManager {
 
     func stopAll() {
         generation &+= 1
+        startTask?.cancel()
+        startTask = nil
         let active = Array(streams.values)
         streams.removeAll()
         if !active.isEmpty {

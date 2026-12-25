@@ -28,6 +28,8 @@ final class DockWatcher {
     var onLeaveDockAndPanel: (() -> Void)?
     /// Current preview panel frame in AppKit coordinates, queried when deciding whether to hide.
     var panelFrameProvider: (() -> CGRect?)?
+    /// Current number of preview cards shown. Safe-triangle protection activates only when > 1.
+    var windowCountProvider: (() -> Int)?
 
     private let dockBundleID = "com.apple.dock"
     private var hoverDebounceInterval: TimeInterval { Double(AppSettings.shared.hoverDelayMs) / 1000.0 }
@@ -42,6 +44,7 @@ final class DockWatcher {
     private var hideWorkItem: DispatchWorkItem?
     private var lastHoveredPID: pid_t?
     private var activeDockItemFrame: CGRect?
+    private var cachedDockListFrame: CGRect?
     private var activeDockPosition: DockPosition = .bottom
 
     // Mouse monitors exist ONLY while the preview panel is active -> 0% idle overhead.
@@ -68,6 +71,7 @@ final class DockWatcher {
     }
 
     func beginDismissMonitoring() {
+        refreshCachedDockListFrame()
         guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             Task { @MainActor in
@@ -93,6 +97,15 @@ final class DockWatcher {
         }
         lastHoveredPID = nil
         activeDockItemFrame = nil
+        cachedDockListFrame = nil
+    }
+
+    private func refreshCachedDockListFrame() {
+        if let list = dockListElement, let listFrameAX = Self.frame(of: list) {
+            cachedDockListFrame = Self.convertAXRectToAppKit(listFrameAX).insetBy(dx: -6, dy: -6)
+        } else {
+            cachedDockListFrame = nil
+        }
     }
 
     private func checkHealth() {
@@ -173,6 +186,7 @@ final class DockWatcher {
         if lastHoveredPID == app.processIdentifier && panelFrameProvider?() != nil {
             activeDockItemFrame = iconFrame
             activeDockPosition = position
+            refreshCachedDockListFrame()
             return
         }
 
@@ -185,14 +199,30 @@ final class DockWatcher {
             screen: screen
         )
 
-        // If previewing another app already, switch quickly; otherwise apply small hover debounce.
-        let delay = (lastHoveredPID != nil && lastHoveredPID != app.processIdentifier) ? 0.03 : hoverDebounceInterval
+        // Determine hover / cross-icon switch delay.
+        // - Single-window previews sit directly above the icon -> keep snappy switching.
+        // - Multi-window previews expand wide -> raise debounce and apply Safe Triangle diagonal-aiming protection.
+        let delay: TimeInterval
+        let isSwitching = (lastHoveredPID != nil && lastHoveredPID != app.processIdentifier && panelFrameProvider?() != nil)
+        if isSwitching {
+            let count = windowCountProvider?() ?? 0
+            if count > 1, isPointInsideSafeTriangle(DockObserverMath.mouseLocation(), panelFrame: panelFrameProvider?()) {
+                delay = 0.34
+            } else if count > 1 {
+                delay = max(hoverDebounceInterval, 0.18)
+            } else {
+                delay = max(hoverDebounceInterval, 0.08)
+            }
+        } else {
+            delay = hoverDebounceInterval
+        }
 
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lastHoveredPID = app.processIdentifier
             self.activeDockItemFrame = iconFrame
             self.activeDockPosition = position
+            self.refreshCachedDockListFrame()
             self.onHoverApp?(hovered)
         }
         hoverWorkItem = item
@@ -235,13 +265,33 @@ final class DockWatcher {
             }
         }
 
-        if let list = dockListElement, let listFrameAX = Self.frame(of: list) {
-            let dockRect = Self.convertAXRectToAppKit(listFrameAX).insetBy(dx: -6, dy: -6)
-            if dockRect.contains(point) {
-                return true
-            }
+        // Pure in-memory hit test — zero cross-process AX IPC during pointer movement.
+        if let dockRect = cachedDockListFrame, dockRect.contains(point) {
+            return true
         }
         return false
+    }
+
+    private func isPointInsideSafeTriangle(_ point: CGPoint, panelFrame: CGRect?) -> Bool {
+        guard let panelFrame, let iconFrame = activeDockItemFrame else { return false }
+        let apex = CGPoint(x: iconFrame.midX, y: iconFrame.midY)
+        let cornerA: CGPoint
+        let cornerB: CGPoint
+        switch activeDockPosition {
+        case .left:
+            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.minY)
+            cornerB = CGPoint(x: panelFrame.minX, y: panelFrame.maxY)
+        case .right:
+            cornerA = CGPoint(x: panelFrame.maxX, y: panelFrame.minY)
+            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.maxY)
+        case .top:
+            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.maxY)
+            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.maxY)
+        case .bottom, .unknown:
+            cornerA = CGPoint(x: panelFrame.minX, y: panelFrame.minY)
+            cornerB = CGPoint(x: panelFrame.maxX, y: panelFrame.minY)
+        }
+        return DockObserverMath.point(point, inTriangle: apex, cornerA, cornerB)
     }
 
     private func scheduleHideIfOutside() {
@@ -346,5 +396,24 @@ final class DockWatcher {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         return NSScreen.screens.first(where: { $0.frame.contains(center) })
             ?? NSScreen.screens.first(where: { $0.frame.intersects(rect) })
+    }
+}
+
+private enum DockObserverMath {
+    static func mouseLocation() -> CGPoint {
+        NSEvent.mouseLocation
+    }
+
+    static func point(_ p: CGPoint, inTriangle a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> Bool {
+        let d1 = sign(p, a, b)
+        let d2 = sign(p, b, c)
+        let d3 = sign(p, c, a)
+        let hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0)
+        let hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0)
+        return !(hasNeg && hasPos)
+    }
+
+    private static func sign(_ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint) -> CGFloat {
+        (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y)
     }
 }
