@@ -5,6 +5,7 @@ import QuartzCore
 final class PreviewPanel: NSPanel {
     var onWindowActivated: ((PreviewWindowInfo) -> Void)?
     var onWindowClosed: ((CGWindowID) -> Void)?
+    var onAllCardsClosed: (() -> Void)?
 
     private let rootContainer = NSView()
     private let scrollView = NSScrollView()
@@ -347,7 +348,7 @@ final class PreviewPanel: NSPanel {
         stackView.removeArrangedSubview(card)
         card.removeFromSuperview()
         if cards.isEmpty {
-            hideAndClear()
+            onAllCardsClosed?()
             return
         }
         stackView.layoutSubtreeIfNeeded()

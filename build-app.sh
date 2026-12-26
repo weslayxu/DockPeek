@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-PROJECT_DIR="/Users/weslayxu/.gemini/antigravity/scratch/TaskbarPreview"
+PROJECT_DIR="${0:A:h}"
 APP_NAME="TaskbarPreview"
 APP_BUNDLE="${PROJECT_DIR}/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"

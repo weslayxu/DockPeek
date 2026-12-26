@@ -260,8 +260,7 @@ final class DockWatcher {
                 return Unmanaged.passUnretained(event)
             }
 
-            let windows = WindowFinder.windows(for: app)
-            guard windows.count >= 2 else {
+            guard WindowFinder.quickWindowCount(for: app.processIdentifier) >= 2 else {
                 return Unmanaged.passUnretained(event)
             }
 
@@ -511,9 +510,12 @@ final class DockWatcher {
     }
 
     private func scheduleHideIfOutside() {
-        hideWorkItem?.cancel()
+        // Keep the existing countdown running so continuous pointer movement outside
+        // the safe zone never postpones dismissal indefinitely.
+        guard hideWorkItem == nil else { return }
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.hideWorkItem = nil
             let loc = NSEvent.mouseLocation
             if !self.isPointerInSafeZone(loc) {
                 self.hoverWorkItem?.cancel()
@@ -590,8 +592,13 @@ final class DockWatcher {
 
         var pos = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pos),
-              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        guard CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID()
+        else { return nil }
+        let posVal = unsafeDowncast(posRef, to: AXValue.self)
+        let sizeVal = unsafeDowncast(sizeRef, to: AXValue.self)
+        guard AXValueGetValue(posVal, .cgPoint, &pos),
+              AXValueGetValue(sizeVal, .cgSize, &size)
         else { return nil }
 
         return CGRect(origin: pos, size: size)

@@ -47,9 +47,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         previewPanel.onWindowClosed = { [weak self] windowID in
             self?.captureManager.stop(windowID: windowID)
-            if self?.previewPanel.isVisible == false {
-                self?.dockWatcher.stopDismissMonitoring()
-            }
+        }
+
+        previewPanel.onAllCardsClosed = { [weak self] in
+            self?.dismissPreview()
         }
 
         dockWatcher.start()

@@ -14,7 +14,41 @@ struct PreviewWindowInfo {
 }
 
 enum WindowFinder {
-    private static let minWindowDimension: CGFloat = 60
+    /// Minimum size for standard / untracked windows to exclude tiny internal helper overlays
+    /// (e.g. Gemini's 166x118 and 92x69 auxiliary windows).
+    private static let minStandardWidth: CGFloat = 180
+    private static let minStandardHeight: CGFloat = 140
+
+    /// Fast, AX-free window count check safe for use inside CGEventTap callbacks.
+    /// Avoids blocking system-wide mouse input when a target app is unresponsive.
+    static func quickWindowCount(for pid: pid_t) -> Int {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return 0
+        }
+        var count = 0
+        var fallbackFloating = 0
+        for entry in list {
+            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  ownerPID == pid,
+                  let layer = entry[kCGWindowLayer as String] as? Int,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= minStandardWidth,
+                  bounds.height >= minStandardHeight
+            else { continue }
+
+            let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
+            if alpha <= 0.01 { continue }
+
+            let isOnScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            if layer == 0 && isOnScreen {
+                count += 1
+            } else if layer >= 1 && layer <= 3 && isOnScreen {
+                fallbackFloating += 1
+            }
+        }
+        return count > 0 ? count : fallbackFloating
+    }
 
     static func windows(for app: NSRunningApplication) -> [PreviewWindowInfo] {
         let pid = app.processIdentifier
@@ -38,8 +72,8 @@ enum WindowFinder {
                   let layer = entry[kCGWindowLayer as String] as? Int,
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= minWindowDimension,
-                  bounds.height >= minWindowDimension
+                  bounds.width >= minStandardWidth,
+                  bounds.height >= minStandardHeight
             else { continue }
 
             guard seen.insert(windowID).inserted else { continue }
@@ -50,8 +84,13 @@ enum WindowFinder {
             let axEntry = axMap[windowID]
             let isOnScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
 
+            // Exclude known non-standard auxiliary windows (tooltips, helper panels, floating widgets)
+            if let subrole = axEntry?.subrole, subrole != "AXStandardWindow" && subrole != "AXDialog" {
+                continue
+            }
+
             let isStandardLayer = (layer == 0)
-            let isMainFloatingLayer = (layer >= 1 && layer <= 3) && isOnScreen && bounds.width >= 160 && bounds.height >= 120
+            let isMainFloatingLayer = (layer >= 1 && layer <= 3) && isOnScreen
             guard isStandardLayer || isMainFloatingLayer else { continue }
 
             // Keep windows that are either on screen or known to AX (covers minimized & other spaces).
@@ -128,15 +167,17 @@ enum WindowFinder {
         guard let ax = window.axElement else { return false }
         var closeBtnRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ax, kAXCloseButtonAttribute as CFString, &closeBtnRef) == .success,
-              let closeBtnRef
+              let closeBtnRef,
+              CFGetTypeID(closeBtnRef) == AXUIElementGetTypeID()
         else { return false }
-        let closeBtn = closeBtnRef as! AXUIElement
+        let closeBtn = unsafeDowncast(closeBtnRef, to: AXUIElement.self)
         return AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success
     }
 
     private struct AXWindowEntry {
         let element: AXUIElement
         let title: String?
+        let subrole: String?
         let isMinimized: Bool
     }
 
@@ -147,24 +188,18 @@ enum WindowFinder {
 
     private static func axWindowInfo(for pid: pid_t) -> AXWindowScan {
         let appElement = AXUIElementCreateApplication(pid)
-
         var focusedID: CGWindowID?
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let focusedRef {
+
+        if let focused = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as CFString) {
             var wid: CGWindowID = 0
-            if _AXUIElementGetWindow(focusedRef as! AXUIElement, &wid) == .success, wid != 0 {
+            if _AXUIElementGetWindow(focused, &wid) == .success, wid != 0 {
                 focusedID = wid
             }
         }
-        if focusedID == nil {
-            var mainRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-               let mainRef {
-                var wid: CGWindowID = 0
-                if _AXUIElementGetWindow(mainRef as! AXUIElement, &wid) == .success, wid != 0 {
-                    focusedID = wid
-                }
+        if focusedID == nil, let main = copyAXElement(appElement, attribute: kAXMainWindowAttribute as CFString) {
+            var wid: CGWindowID = 0
+            if _AXUIElementGetWindow(main, &wid) == .success, wid != 0 {
+                focusedID = wid
             }
         }
 
@@ -179,12 +214,14 @@ enum WindowFinder {
             guard _AXUIElementGetWindow(element, &wid) == .success, wid != 0 else { continue }
 
             var titleRef: CFTypeRef?
-            let title: String?
-            if AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success {
-                title = titleRef as? String
-            } else {
-                title = nil
-            }
+            let title = (AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef) == .success)
+                ? (titleRef as? String)
+                : nil
+
+            var subroleRef: CFTypeRef?
+            let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+                ? (subroleRef as? String)
+                : nil
 
             var minRef: CFTypeRef?
             let isMinimized: Bool
@@ -195,8 +232,17 @@ enum WindowFinder {
                 isMinimized = false
             }
 
-            map[wid] = AXWindowEntry(element: element, title: title, isMinimized: isMinimized)
+            map[wid] = AXWindowEntry(element: element, title: title, subrole: subrole, isMinimized: isMinimized)
         }
         return AXWindowScan(entries: map, focusedWindowID: focusedID)
+    }
+
+    private static func copyAXElement(_ parent: AXUIElement, attribute: CFString) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(parent, attribute, &ref) == .success,
+              let ref,
+              CFGetTypeID(ref) == AXUIElementGetTypeID()
+        else { return nil }
+        return unsafeDowncast(ref, to: AXUIElement.self)
     }
 }

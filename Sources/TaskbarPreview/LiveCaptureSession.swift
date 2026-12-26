@@ -2,14 +2,16 @@ import Cocoa
 import CoreMedia
 import CoreVideo
 import IOSurface
+import os
 import QuartzCore
 import ScreenCaptureKit
 
 /// Zero-copy live preview manager.
-/// Streams at 15fps directly into CALayer.contents via IOSurface (no CGImage conversion, no CPU scaling).
+/// Streams directly into CALayer.contents via IOSurface (no CGImage conversion, no CPU scaling).
 @MainActor
 final class LiveCaptureManager {
     private var streams: [CGWindowID: WindowStreamSession] = [:]
+    private var cancelledWindowIDs = Set<CGWindowID>()
     private var generation: UInt64 = 0
     private var startTask: Task<Void, Never>?
 
@@ -29,19 +31,31 @@ final class LiveCaptureManager {
 
         guard !targets.isEmpty else { return }
 
-        // Step 1: Instant placeholder frame via SkyLight private API while SCStream spins up (~50-100ms).
+        // Step 1: Fetch placeholder frames off the main thread via SkyLight so UI stays responsive.
         if usePlaceholder {
-            for target in targets {
-                if let placeholder = PrivateAPIs.capturePlaceholderImage(windowID: target.window.id) {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    target.layer.contents = placeholder
-                    CATransaction.commit()
+            let placeholderItems = targets.map { (id: $0.window.id, layer: WeakLayerBox(layer: $0.layer)) }
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                for item in placeholderItems {
+                    guard let image = PrivateAPIs.capturePlaceholderImage(windowID: item.id) else { continue }
+                    DispatchQueue.main.async {
+                        guard let self,
+                              self.generation == currentGen,
+                              !self.cancelledWindowIDs.contains(item.id),
+                              let layer = item.layer.layer
+                        else { return }
+                        // Only apply placeholder if live IOSurface hasn't already arrived.
+                        if layer.contents == nil {
+                            CATransaction.begin()
+                            CATransaction.setDisableActions(true)
+                            layer.contents = image
+                            CATransaction.commit()
+                        }
+                    }
                 }
             }
         }
 
-        // Step 2: Spin up IOSurface-backed SCStreams for non-minimized windows.
+        // Step 2: Concurrently spin up IOSurface-backed SCStreams for non-minimized windows.
         startTask = Task { [weak self] in
             guard let self else { return }
             let neededIDs = Set(targets.filter { !$0.window.isMinimized }.map { $0.window.id })
@@ -55,10 +69,13 @@ final class LiveCaptureManager {
 
             let scMap = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
 
+            var sessionsToStart: [WindowStreamSession] = []
             for target in targets {
                 guard !Task.isCancelled, self.generation == currentGen else { return }
-                guard !target.window.isMinimized,
-                      let scWindow = scMap[target.window.id],
+                let wid = target.window.id
+                guard !self.cancelledWindowIDs.contains(wid),
+                      !target.window.isMinimized,
+                      let scWindow = scMap[wid],
                       scWindow.frame.width > 1,
                       scWindow.frame.height > 1
                 else { continue }
@@ -81,8 +98,17 @@ final class LiveCaptureManager {
                     pixelSize: CGSize(width: pixelWidth, height: pixelHeight),
                     fps: targetFPS
                 )
-                self.streams[target.window.id] = session
-                await session.start()
+                self.streams[wid] = session
+                sessionsToStart.append(session)
+            }
+
+            guard !sessionsToStart.isEmpty else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for session in sessionsToStart {
+                    group.addTask {
+                        await session.start()
+                    }
+                }
             }
         }
     }
@@ -104,6 +130,7 @@ final class LiveCaptureManager {
     }
 
     func stop(windowID: CGWindowID) {
+        cancelledWindowIDs.insert(windowID)
         if let session = streams.removeValue(forKey: windowID) {
             Task { await session.stop() }
         }
@@ -113,12 +140,17 @@ final class LiveCaptureManager {
         generation &+= 1
         startTask?.cancel()
         startTask = nil
+        cancelledWindowIDs.removeAll()
         let active = Array(streams.values)
         streams.removeAll()
         if !active.isEmpty {
             Task {
-                for session in active {
-                    await session.stop()
+                await withTaskGroup(of: Void.self) { group in
+                    for session in active {
+                        group.addTask {
+                            await session.stop()
+                        }
+                    }
                 }
             }
         }
@@ -126,18 +158,21 @@ final class LiveCaptureManager {
 }
 
 private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Sendable {
+    private struct State {
+        var stream: SCStream?
+        var isStopped = false
+    }
+
     private let window: SCWindow
-    private weak var targetLayer: CALayer?
+    private let layerBox: WeakLayerBox
     private let pixelSize: CGSize
     private let fps: Int32
     private let queue: DispatchQueue
-
-    private var stream: SCStream?
-    private var isStopped = false
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(window: SCWindow, targetLayer: CALayer, pixelSize: CGSize, fps: Int32) {
         self.window = window
-        self.targetLayer = targetLayer
+        self.layerBox = WeakLayerBox(layer: targetLayer)
         self.pixelSize = pixelSize
         self.fps = fps
         self.queue = DispatchQueue(label: "TaskbarPreview.SCStream.\(window.windowID)", qos: .userInteractive)
@@ -145,7 +180,8 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
     }
 
     func start() async {
-        guard !isStopped else { return }
+        let alreadyStopped = state.withLock { $0.isStopped }
+        guard !alreadyStopped else { return }
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
@@ -164,26 +200,34 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
         do {
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await newStream.startCapture()
-            if isStopped {
+            let shouldStopImmediately = state.withLock { s -> Bool in
+                if s.isStopped {
+                    return true
+                }
+                s.stream = newStream
+                return false
+            }
+            if shouldStopImmediately {
                 try? await newStream.stopCapture()
-            } else {
-                self.stream = newStream
             }
         } catch {
-            self.stream = nil
+            NSLog("TaskbarPreview: failed to start SCStream for window %u: %@", window.windowID, error.localizedDescription)
         }
     }
 
     func stop() async {
-        isStopped = true
-        let current = stream
-        stream = nil
-        if let current {
-            try? await current.stopCapture()
+        let currentStream = state.withLock { s -> SCStream? in
+            s.isStopped = true
+            let existing = s.stream
+            s.stream = nil
+            return existing
         }
-        let layerBox = WeakLayerBox(layer: targetLayer)
+        if let currentStream {
+            try? await currentStream.stopCapture()
+        }
+        let box = layerBox
         await MainActor.run {
-            guard let layer = layerBox.layer else { return }
+            guard let layer = box.layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contents = nil
@@ -192,14 +236,18 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard !isStopped, type == .screen else { return }
+        let stopped = state.withLock { $0.isStopped }
+        guard !stopped, type == .screen else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue()
         else { return }
 
+        let box = layerBox
         // Direct IOSurface -> CALayer.contents handoff on main thread without creating CGImage.
         DispatchQueue.main.async { [weak self, ioSurface] in
-            guard let self, !self.isStopped, let layer = self.targetLayer else { return }
+            guard let self else { return }
+            let stoppedNow = self.state.withLock { $0.isStopped }
+            guard !stoppedNow, let layer = box.layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contents = ioSurface
