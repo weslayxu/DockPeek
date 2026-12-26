@@ -1,7 +1,14 @@
 import ApplicationServices
 import Cocoa
 
-struct PreviewWindowInfo {
+// Immutable snapshot. AX handles are only queried on the worker and used for explicit actions.
+struct PreviewWindowInfo: @unchecked Sendable {
+    func hasSameCardLayout(_ other: Self) -> Bool {
+        id == other.id && pid == other.pid && bounds.size == other.bounds.size
+            && isMinimized == other.isMinimized && isFocused == other.isFocused
+            && isOnActiveSpace == other.isOnActiveSpace && (axElement == nil) == (other.axElement == nil)
+    }
+
     let id: CGWindowID
     let pid: pid_t
     let app: NSRunningApplication
@@ -19,40 +26,15 @@ enum WindowFinder {
     private static let minStandardWidth: CGFloat = 180
     private static let minStandardHeight: CGFloat = 140
 
-    /// Fast, AX-free window count check safe for use inside CGEventTap callbacks.
-    /// Avoids blocking system-wide mouse input when a target app is unresponsive.
-    static func quickWindowCount(for pid: pid_t) -> Int {
-        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return 0
-        }
-        var count = 0
-        var fallbackFloating = 0
-        for entry in list {
-            guard let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID == pid,
-                  let layer = entry[kCGWindowLayer as String] as? Int,
-                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= minStandardWidth,
-                  bounds.height >= minStandardHeight
-            else { continue }
-
-            let alpha = (entry[kCGWindowAlpha as String] as? Double) ?? 1.0
-            if alpha <= 0.01 { continue }
-
-            let isOnScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            if layer == 0 && isOnScreen {
-                count += 1
-            } else if layer >= 1 && layer <= 3 && isOnScreen {
-                fallbackFloating += 1
-            }
-        }
-        return count > 0 ? count : fallbackFloating
+    static func scan(_ app: NSRunningApplication) async -> [PreviewWindowInfo] {
+        let worker = Task.detached(priority: .userInitiated) { windows(for: app) }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
     }
 
     static func windows(for app: NSRunningApplication) -> [PreviewWindowInfo] {
         let pid = app.processIdentifier
         let axInfo = axWindowInfo(for: pid)
+        guard !Task.isCancelled else { return [] }
         let axMap = axInfo.entries
         let focusedID = axInfo.focusedWindowID
         let activeSpaces = PrivateAPIs.activeSpaceIDs()
@@ -188,6 +170,7 @@ enum WindowFinder {
 
     private static func axWindowInfo(for pid: pid_t) -> AXWindowScan {
         let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
         var focusedID: CGWindowID?
 
         if let focused = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as CFString) {
@@ -210,6 +193,7 @@ enum WindowFinder {
 
         var map: [CGWindowID: AXWindowEntry] = [:]
         for element in elements {
+            if Task.isCancelled { break }
             var wid: CGWindowID = 0
             guard _AXUIElementGetWindow(element, &wid) == .success, wid != 0 else { continue }
 

@@ -6,9 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let dockWatcher = DockWatcher()
     private let previewPanel = PreviewPanel()
     private let captureManager = LiveCaptureManager()
-    private let settingsController = SettingsWindowController()
+    private lazy var settingsController = SettingsWindowController()
     private var statusItem: NSStatusItem?
-    private var activePreviewPID: pid_t?
+    private var active: HoveredDockApp?
+    private var snapshot: [PreviewWindowInfo] = []
+    private var refreshTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -28,12 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.previewPanel.currentWindowCount ?? 0
         }
 
-        dockWatcher.onHoverApp = { [weak self] hovered in
-            self?.handleHover(hovered)
-        }
-
-        dockWatcher.onClickMultiWindowApp = { [weak self] hovered in
-            self?.handleHover(hovered)
+        dockWatcher.onHoverApp = { [weak self] hovered, windows in
+            self?.present(hovered, windows)
         }
 
         dockWatcher.onLeaveDockAndPanel = { [weak self] in
@@ -45,13 +43,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             WindowFinder.activate(window: info)
         }
 
-        previewPanel.onWindowClosed = { [weak self] windowID in
-            self?.captureManager.stop(windowID: windowID)
+        previewPanel.onCloseRequest = { [weak self] info in
+            Task { @MainActor in
+                let pressed = await Task.detached { WindowFinder.close(window: info) }.value
+                guard pressed, let self, self.active?.app == info.app else { return }
+                // A successful press may only open a save sheet. Rescan instead of removing the card.
+                self.scheduleRefresh(after: .milliseconds(150))
+            }
         }
-
-        previewPanel.onAllCardsClosed = { [weak self] in
-            self?.dismissPreview()
-        }
+        previewPanel.onCardHover = { [weak self] id in self?.captureManager.hoveredID = id }
+        previewPanel.onViewportChanged = { [weak self] in self?.updateCapture() }
 
         dockWatcher.start()
     }
@@ -61,28 +62,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dockWatcher.stop()
     }
 
-    private func handleHover(_ hovered: HoveredDockApp) {
-        if activePreviewPID == hovered.app.processIdentifier && previewPanel.isVisible {
-            return
+    private func present(_ hovered: HoveredDockApp, _ windows: [PreviewWindowInfo]) {
+        guard !windows.isEmpty else { dismissPreview(); return }
+        let changed = active?.app != hovered.app || active?.screen != hovered.screen
+            || !snapshot.elementsEqual(windows, by: { $0.hasSameCardLayout($1) })
+        active = hovered
+        snapshot = windows
+        if changed {
+            previewPanel.show(windows: windows, hovered: hovered)
+            dockWatcher.beginDismissMonitoring()
+            updateCapture()
+        } else {
+            previewPanel.refreshTitles(windows)
         }
+        scheduleRefresh(after: .seconds(1))
+    }
 
-        let windows = WindowFinder.windows(for: hovered.app)
-        guard !windows.isEmpty else {
-            dismissPreview()
-            return
+    private func updateCapture() {
+        guard let active else { return }
+        captureManager.update(targets: previewPanel.visibleTargets, backingScaleFactor: active.screen.backingScaleFactor)
+    }
+
+    private func scheduleRefresh(after delay: Duration) {
+        refreshTask?.cancel()
+        guard let active else { return }
+        refreshTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            let windows = await WindowFinder.scan(active.app)
+            guard !Task.isCancelled, let self else { return }
+            self.dockWatcher.updateSnapshot(pid: active.app.processIdentifier, windows: windows)
+            self.present(active, windows)
         }
-
-        activePreviewPID = hovered.app.processIdentifier
-        let targets = previewPanel.show(windows: windows, hovered: hovered)
-        dockWatcher.beginDismissMonitoring()
-        captureManager.start(
-            targets: targets,
-            backingScaleFactor: hovered.screen.backingScaleFactor
-        )
     }
 
     private func dismissPreview() {
-        activePreviewPID = nil
+        refreshTask?.cancel()
+        active = nil
+        snapshot = []
         dockWatcher.stopDismissMonitoring()
         previewPanel.hideAndClear { [weak self] in
             self?.captureManager.stopAll()
@@ -115,11 +131,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestPermissionsIfNeeded() {
-        let axOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let axOptions = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         let axGranted = AXIsProcessTrustedWithOptions(axOptions)
         let screenGranted = CGPreflightScreenCaptureAccess()
         if !axGranted || !screenGranted {
-            settingsController.show()
+            settingsController.show(permissions: true)
         }
     }
 

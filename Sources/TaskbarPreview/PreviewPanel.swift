@@ -4,8 +4,23 @@ import QuartzCore
 @MainActor
 final class PreviewPanel: NSPanel {
     var onWindowActivated: ((PreviewWindowInfo) -> Void)?
-    var onWindowClosed: ((CGWindowID) -> Void)?
-    var onAllCardsClosed: (() -> Void)?
+    var onCloseRequest: ((PreviewWindowInfo) -> Void)?
+    var onCardHover: ((CGWindowID?) -> Void)?
+    var onViewportChanged: (() -> Void)?
+    private var targets: [CaptureTarget] = []
+    private var strideWidth: CGFloat = 1
+    private var viewportWidth: CGFloat = 0
+
+    var visibleTargets: [CaptureTarget] {
+        let range = previewRange(count: targets.count, offset: scrollView.contentView.bounds.minX,
+                                 width: viewportWidth, stride: strideWidth, padding: panelPadding)
+        return Array(targets[range])
+    }
+
+    @objc private func viewportChanged() {
+        guard !targets.isEmpty, !isHiding else { return }
+        onViewportChanged?()
+    }
 
     private let rootContainer = NSView()
     private let scrollView = NSScrollView()
@@ -78,6 +93,9 @@ final class PreviewPanel: NSPanel {
         ])
 
         installGlassSurface(wrapping: scrollView)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
     }
 
     private func installGlassSurface(wrapping innerView: NSView) {
@@ -118,6 +136,10 @@ final class PreviewPanel: NSPanel {
             host.topAnchor.constraint(equalTo: rootContainer.topAnchor),
             host.bottomAnchor.constraint(equalTo: rootContainer.bottomAnchor)
         ])
+    }
+
+    func refreshTitles(_ windows: [PreviewWindowInfo]) {
+        for window in windows { cards[window.id]?.updateTitle(window.title) }
     }
 
     func refreshVisualStyle() {
@@ -191,7 +213,8 @@ final class PreviewPanel: NSPanel {
     func show(
         windows: [PreviewWindowInfo],
         hovered: HoveredDockApp
-    ) -> [(window: PreviewWindowInfo, layer: CALayer, targetPointSize: CGSize)] {
+    ) {
+        let oldOffset = targets.first?.window.pid == hovered.app.processIdentifier ? scrollView.contentView.bounds.minX : 0
         hideGeneration &+= 1
         let wasVisible = isVisible && !isHiding && alphaValue > 0.05
         isHiding = false
@@ -218,7 +241,7 @@ final class PreviewPanel: NSPanel {
         )
         let icon = hovered.app.icon
 
-        var targets: [(window: PreviewWindowInfo, layer: CALayer, targetPointSize: CGSize)] = []
+        var newTargets: [CaptureTarget] = []
 
         for window in windows {
             let thumbSize: CGSize
@@ -235,18 +258,16 @@ final class PreviewPanel: NSPanel {
                 thumbnailSize: thumbSize,
                 hasMultipleWindows: windows.count > 1
             )
+            card.onHover = { [weak self] id in self?.onCardHover?(id) }
             card.onSelect = { [weak self] info in
                 self?.onWindowActivated?(info)
             }
             card.onClose = { [weak self] info in
-                if WindowFinder.close(window: info) {
-                    self?.removeCard(windowID: info.id)
-                    self?.onWindowClosed?(info.id)
-                }
+                self?.onCloseRequest?(info)
             }
             cards[window.id] = card
             stackView.addArrangedSubview(card)
-            targets.append((window, card.thumbnailLayer, thumbSize))
+            newTargets.append((window, card.thumbnailLayer, thumbSize))
         }
 
         scrollView.hasHorizontalScroller = needsScroll
@@ -301,10 +322,14 @@ final class PreviewPanel: NSPanel {
             invalidateShadow()
         }
 
-        return targets
+        strideWidth = cardWidth + cardSpacing
+        viewportWidth = panelWidth
+        scrollView.contentView.scroll(to: NSPoint(x: min(oldOffset, max(0, totalDocWidth - panelWidth)), y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        targets = newTargets
     }
 
-    func hideAndClear(completion: (() -> Void)? = nil) {
+    func hideAndClear(completion: (@MainActor @Sendable () -> Void)? = nil) {
         guard isVisible else {
             clearCards()
             completion?()
@@ -343,42 +368,9 @@ final class PreviewPanel: NSPanel {
         })
     }
 
-    private func removeCard(windowID: CGWindowID) {
-        guard let card = cards.removeValue(forKey: windowID) else { return }
-        stackView.removeArrangedSubview(card)
-        card.removeFromSuperview()
-        if cards.isEmpty {
-            onAllCardsClosed?()
-            return
-        }
-        stackView.layoutSubtreeIfNeeded()
-        let contentSize = stackView.fittingSize
-        let totalDocWidth = contentSize.width + panelPadding * 2
-        let totalDocHeight = contentSize.height + panelPadding * 2
-        let newSize = CGSize(
-            width: min(frame.width, totalDocWidth),
-            height: totalDocHeight
-        )
-        if let docView = scrollView.documentView {
-            docView.setFrameSize(CGSize(width: max(newSize.width, totalDocWidth), height: totalDocHeight))
-            docView.layoutSubtreeIfNeeded()
-        }
-        let newOrigin = CGPoint(x: frame.midX - newSize.width / 2, y: frame.origin.y)
-        let newFrame = CGRect(origin: newOrigin, size: newSize)
-
-        if AppSettings.shared.animationsEnabled {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                ctx.allowsImplicitAnimation = true
-                self.animator().setFrame(newFrame, display: true)
-            }
-        } else {
-            setFrame(newFrame, display: true)
-        }
-    }
-
     private func clearCards() {
+        onCardHover?(nil)
+        targets.removeAll()
         for card in cards.values {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -467,6 +459,7 @@ private final class ThumbnailHostView: NSView {
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.clear.cgColor
 
+        thumbnailLayer.actions = ["contents": NSNull()]
         thumbnailLayer.contentsGravity = .resizeAspect
         thumbnailLayer.magnificationFilter = .linear
         thumbnailLayer.minificationFilter = .trilinear
@@ -499,11 +492,13 @@ private final class ThumbnailCardView: NSView {
     private let thumbHost = ThumbnailHostView()
     var thumbnailLayer: CALayer { thumbHost.thumbnailLayer }
 
+    var onHover: ((CGWindowID?) -> Void)?
     var onSelect: ((PreviewWindowInfo) -> Void)?
     var onClose: ((PreviewWindowInfo) -> Void)?
 
     private let closeButton = CloseLightButton()
     private let titleMarquee: MarqueeTitleView
+    func updateTitle(_ title: String) { titleMarquee.updateTitle(title) }
     private var trackingAreaRef: NSTrackingArea?
     private var isHovered = false
     private let headerHeight: CGFloat = 22
@@ -630,12 +625,14 @@ private final class ThumbnailCardView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        onHover?(windowInfo.id)
         updateCardHighlight(hovered: true, animated: true)
         titleMarquee.startScrollingIfNeeded()
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        onHover?(nil)
         updateCardHighlight(hovered: false, animated: true)
         titleMarquee.stopAndReset()
     }
@@ -781,13 +778,14 @@ private final class CloseLightButton: NSView {
 
 /// Zero-idle-overhead title view powered by CATextLayer:
 /// truncates cleanly at rest, smoothly scrolls full unwrapped text on hover without clipping.
-private final class MarqueeTitleView: NSView {
+final class MarqueeTitleView: NSView {
     private let textLayer = CATextLayer()
-    private let titleText: String
+    private var titleText: String
     private let normalFont = NSFont.systemFont(ofSize: 13, weight: .medium)
     private let highlightedFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
     private var currentFont: NSFont
-    private var isScrolling = false
+    private(set) var isScrolling = false
+    private var wantsScrolling = false
 
     init(title: String) {
         self.titleText = title
@@ -805,6 +803,13 @@ private final class MarqueeTitleView: NSView {
         textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         textLayer.foregroundColor = NSColor.labelColor.cgColor
         layer?.addSublayer(textLayer)
+    }
+
+    func updateTitle(_ title: String) {
+        guard title != titleText else { return }
+        titleText = title
+        textLayer.string = title
+        needsLayout = true
     }
 
     func setHighlighted(_ highlighted: Bool) {
@@ -842,7 +847,10 @@ private final class MarqueeTitleView: NSView {
 
     override func layout() {
         super.layout()
-        guard !isScrolling else { return }
+        if wantsScrolling {
+            configureScroll()
+            if isScrolling { return }
+        }
         let lineHeight = measuredTextSize().height
         let y = ((bounds.height - lineHeight) / 2).rounded()
         CATransaction.begin()
@@ -853,11 +861,21 @@ private final class MarqueeTitleView: NSView {
     }
 
     func startScrollingIfNeeded() {
+        wantsScrolling = true
+        needsLayout = true
         layoutSubtreeIfNeeded()
+    }
+
+    private func configureScroll() {
         let textSize = measuredTextSize()
         let visibleWidth = floor(bounds.width)
         let overflow = textSize.width - visibleWidth
-        guard visibleWidth > 0, overflow > 1 else { return }
+        guard visibleWidth > 0, overflow > 0 else {
+            textLayer.removeAnimation(forKey: "marqueeScroll")
+            textLayer.truncationMode = .end
+            isScrolling = false
+            return
+        }
 
         textLayer.removeAnimation(forKey: "marqueeScroll")
         isScrolling = true
@@ -885,6 +903,7 @@ private final class MarqueeTitleView: NSView {
     }
 
     func stopAndReset() {
+        wantsScrolling = false
         guard isScrolling else { return }
         isScrolling = false
         let lineHeight = measuredTextSize().height

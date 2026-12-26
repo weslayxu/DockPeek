@@ -3,7 +3,7 @@ import Cocoa
 import CoreGraphics
 
 @MainActor
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSWindowDelegate {
     var onStyleChanged: (() -> Void)?
 
     private let fpsValues: [Int32] = [10, 15, 20, 30]
@@ -12,7 +12,7 @@ final class SettingsWindowController: NSWindowController {
     private let hoverSlider = NSSlider(value: 80, minValue: 0, maxValue: 400, target: nil, action: nil)
     private let hoverValueLabel = NSTextField(labelWithString: "80 ms")
     private let sizeSlider = NSSlider(value: 236, minValue: 160, maxValue: 380, target: nil, action: nil)
-    private let sizeValueLabel = NSTextField(labelWithString: "236 × 142 pt")
+    private let sizeValueLabel = NSTextField(labelWithString: "236 pt")
     private let sizeModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let appearanceControl = NSSegmentedControl()
     private let glassStylePopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -24,199 +24,177 @@ final class SettingsWindowController: NSWindowController {
     private let screenBadge = PermissionBadgeView()
     private var refreshTimer: Timer?
 
-    private let contentHorizontalInset: CGFloat = 22
     private let cardCornerRadius: CGFloat = 12
     private let sliderWidth: CGFloat = 160
     private let valueLabelWidth: CGFloat = 86
 
-    init() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 590),
-            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: true
-        )
-        window.title = "TaskbarPreview 设置"
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
-        window.isReleasedWhenClosed = false
-        window.center()
+    private enum Pane: String, CaseIterable {
+        case general, appearance, permissions
+        var title: String {
+            switch self { case .general: "通用"; case .appearance: "外观"; case .permissions: "权限" }
+        }
+        var symbol: String {
+            switch self { case .general: "gearshape"; case .appearance: "circle.lefthalf.filled"; case .permissions: "hand.raised" }
+        }
+        var identifier: NSToolbarItem.Identifier { .init(rawValue) }
+    }
 
+    private var panes: [Pane: NSStackView] = [:]
+    private let toolbar = NSToolbar(identifier: "SettingsToolbar")
+    private let paneKey = "lastSettingsPane"
+    private var selected: Pane = .general
+
+    init() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 508, height: 320),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: true)
         super.init(window: window)
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.toolbarStyle = .preference
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.displayMode = .iconAndLabel
+        window.toolbar = toolbar
+        window.delegate = self
         buildUI()
         loadValues()
+        select(Pane(rawValue: UserDefaults.standard.string(forKey: paneKey) ?? "") ?? .general)
+        if !window.setFrameUsingName("PreviewSettings", force: false) { window.center() }
+        window.setFrameAutosaveName("PreviewSettings")
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    required init?(coder: NSCoder) { nil }
 
-    func show() {
+    func show(permissions: Bool = false) {
         loadValues()
-        updatePermissionLabels()
-        window?.center()
+        if permissions { select(.permissions) }
         showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        refreshPermissions()
+    }
 
+    func windowWillClose(_ notification: Notification) {
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.window?.isVisible == true else {
-                    self?.refreshTimer?.invalidate()
-                    self?.refreshTimer = nil
-                    return
-                }
-                self.updatePermissionLabels()
-            }
+        refreshTimer = nil
+    }
+
+    private func refreshPermissions() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        guard selected == .permissions, window?.isVisible == true else { return }
+        updatePermissionLabels()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updatePermissionLabels() }
         }
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Pane.allCases.map(\.identifier)
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarAllowedItemIdentifiers(toolbar)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarAllowedItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let pane = Pane(rawValue: id.rawValue) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = pane.title
+        item.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: pane.title)
+        item.target = self
+        item.action = #selector(changePane)
+        return item
+    }
+
+    @objc private func changePane(_ sender: NSToolbarItem) {
+        if let pane = Pane(rawValue: sender.itemIdentifier.rawValue) { select(pane) }
+    }
+
+    private func select(_ pane: Pane) {
+        guard let window, let stack = panes[pane] else { return }
+        selected = pane
+        toolbar.selectedItemIdentifier = pane.identifier
+        window.title = pane.title
+        UserDefaults.standard.set(pane.rawValue, forKey: paneKey)
+        let host = NSView()
+        host.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: host.topAnchor, constant: 18)
+        ])
+        let top = window.frame.maxY
+        let size = NSSize(width: 508, height: ceil(stack.fittingSize.height) + 40)
+        host.setFrameSize(size)
+        window.contentView = host
+        window.setContentSize(size)
+        window.setFrameTopLeftPoint(NSPoint(x: window.frame.minX, y: top))
+        window.recalculateKeyViewLoop()
+        refreshPermissions()
+    }
+
+    private func page(_ sections: [(String, [NSView])]) -> NSStackView {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.widthAnchor.constraint(equalToConstant: 468).isActive = true
+        for (name, rows) in sections {
+            stack.addArrangedSubview(makeSectionLabel(name))
+            let group = makeGroupCard(rows: rows)
+            stack.addArrangedSubview(group)
+            group.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            stack.setCustomSpacing(18, after: group)
+        }
+        return stack
     }
 
     private func buildUI() {
-        guard let window, let contentView = window.contentView else { return }
-
-        let backdrop = NSVisualEffectView()
-        backdrop.material = .windowBackground
-        backdrop.blendingMode = .behindWindow
-        backdrop.state = .active
-        backdrop.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(backdrop)
-        NSLayoutConstraint.activate([
-            backdrop.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            backdrop.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            backdrop.topAnchor.constraint(equalTo: contentView.topAnchor),
-            backdrop.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
-        ])
-
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.translatesAutoresizingMaskIntoConstraints = false
-
-        let header = makeHeader()
-        root.addArrangedSubview(header)
-        root.setCustomSpacing(18, after: header)
-
-        // Group 1: 预览
         clickPreviewSwitch.target = self
         clickPreviewSwitch.action = #selector(clickPreviewChanged)
-
-        let previewCard = makeGroupCard(rows: [
-            makeRow(symbol: "speedometer", title: "动态帧率", control: configureFPSControl()),
-            makeRow(symbol: "timer", title: "悬停延迟", control: configureHoverControl()),
-            makeRow(symbol: "arrow.up.left.and.arrow.down.right", title: "预览大小", control: configureSizeSlider()),
-            makeRow(symbol: "rectangle.grid.2x2", title: "尺寸模式", control: configureSizeModeControl()),
-            makeRow(symbol: "cursorarrow.click.2", title: "点击弹出预览", subtitle: "多窗口应用点击 Dock 图标时显示预览", control: clickPreviewSwitch)
-        ])
-        root.addArrangedSubview(makeSectionLabel("预览"))
-        root.addArrangedSubview(previewCard)
-        root.setCustomSpacing(16, after: previewCard)
-
-        // Group 2: 外观与性能
-        var appearanceRows: [NSView] = [
-            makeRow(symbol: "circle.lefthalf.filled", title: "外观风格", control: configureAppearanceControl())
-        ]
-        if #available(macOS 26.0, *) {
-            appearanceRows.append(makeRow(symbol: "sparkles", title: "玻璃材质", control: configureGlassControl()))
-        }
         animationSwitch.target = self
         animationSwitch.action = #selector(animationChanged)
-        appearanceRows.append(makeRow(symbol: "wand.and.stars", title: "过渡动画", subtitle: "弹出、退场与跨图标滑动", control: animationSwitch))
-
         placeholderSwitch.target = self
         placeholderSwitch.action = #selector(placeholderChanged)
-        appearanceRows.append(makeRow(symbol: "bolt.fill", title: "秒开首帧", subtitle: "使用 CGSHWCaptureWindowList 占位", control: placeholderSwitch))
-
-        let appearanceCard = makeGroupCard(rows: appearanceRows)
-        root.addArrangedSubview(makeSectionLabel("Liquid Glass 与性能"))
-        root.addArrangedSubview(appearanceCard)
-        root.setCustomSpacing(16, after: appearanceCard)
-
-        // Group 3: 系统权限
-        let axBtn = makeCompactButton(title: "打开设置", action: #selector(openAccessibility))
-        let screenBtn = makeCompactButton(title: "打开设置", action: #selector(openScreenRecording))
-        let permCard = makeGroupCard(rows: [
-            makePermissionRow(symbol: "figure.stand", title: "辅助功能", subtitle: "监听 Dock 图标悬停", badge: axBadge, button: axBtn),
-            makePermissionRow(symbol: "record.circle", title: "屏幕录制", subtitle: "零拷贝 IOSurface 捕获", badge: screenBadge, button: screenBtn)
+        hoverSlider.setAccessibilityLabel("悬停延迟")
+        sizeSlider.setAccessibilityLabel("预览宽度")
+        panes[.general] = page([
+            ("Dock 交互", [
+                makeRow(symbol: "timer", title: "悬停延迟", control: configureHoverControl()),
+                makeRow(symbol: "cursorarrow.click.2", title: "点击显示预览", subtitle: "点按有多个窗口的应用时，先显示窗口预览。", control: clickPreviewSwitch)
+            ]),
+            ("实时预览", [
+                makeRow(symbol: "speedometer", title: "最高帧率", subtitle: "多窗口时优先刷新指针下的预览。", control: configureFPSControl()),
+                makeRow(symbol: "bolt", title: "快速显示预览", subtitle: "实时画面加载前，先显示窗口快照。", control: placeholderSwitch)
+            ])
         ])
-        root.addArrangedSubview(makeSectionLabel("系统权限"))
-        root.addArrangedSubview(permCard)
-        root.setCustomSpacing(12, after: permCard)
-
-        let footer = NSTextField(labelWithString: "已绑定固定开发证书签名 · 纯 AppKit + CoreAnimation + IOSurface 零拷贝")
-        footer.font = .systemFont(ofSize: 11)
-        footer.textColor = .tertiaryLabelColor
-        root.addArrangedSubview(footer)
-
-        contentView.addSubview(root)
-        NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: contentHorizontalInset),
-            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -contentHorizontalInset),
-            root.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 42),
-            root.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
-
-            header.widthAnchor.constraint(equalTo: root.widthAnchor),
-            previewCard.widthAnchor.constraint(equalTo: root.widthAnchor),
-            appearanceCard.widthAnchor.constraint(equalTo: root.widthAnchor),
-            permCard.widthAnchor.constraint(equalTo: root.widthAnchor)
+        panes[.appearance] = page([
+            ("预览窗口", [
+                makeRow(symbol: "circle.lefthalf.filled", title: "外观", control: configureAppearanceControl()),
+                makeRow(symbol: "sparkles", title: "玻璃材质", control: configureGlassControl()),
+                makeRow(symbol: "rectangle.on.rectangle", title: "过渡动画", control: animationSwitch)
+            ]),
+            ("缩略图", [
+                makeRow(symbol: "rectangle.grid.2x2", title: "尺寸模式", control: configureSizeModeControl()),
+                makeRow(symbol: "arrow.left.and.right", title: "预览宽度", control: configureSizeSlider())
+            ])
         ])
-
-        contentView.layoutSubtreeIfNeeded()
-        let fitHeight = contentView.fittingSize.height
-        window.setContentSize(NSSize(width: 520, height: max(fitHeight, 560)))
-    }
-
-    private func makeHeader() -> NSView {
-        let row = NSView()
-        row.translatesAutoresizingMaskIntoConstraints = false
-
-        let iconTile = NSView()
-        iconTile.wantsLayer = true
-        iconTile.layer?.cornerRadius = 10
-        iconTile.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-        iconTile.translatesAutoresizingMaskIntoConstraints = false
-
-        let iconImg = NSImageView()
-        if let sym = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: nil) {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-            iconImg.image = sym.withSymbolConfiguration(cfg)
-            iconImg.contentTintColor = .controlAccentColor
-        }
-        iconImg.translatesAutoresizingMaskIntoConstraints = false
-        iconTile.addSubview(iconImg)
-
-        let title = NSTextField(labelWithString: "TaskbarPreview")
-        title.font = .systemFont(ofSize: 17, weight: .semibold)
-
-        let subtitle = NSTextField(labelWithString: "极简轻量 macOS Dock 动态预览")
-        subtitle.font = .systemFont(ofSize: 12)
-        subtitle.textColor = .secondaryLabelColor
-
-        let textStack = NSStackView(views: [title, subtitle])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 2
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-
-        row.addSubview(iconTile)
-        row.addSubview(textStack)
-        NSLayoutConstraint.activate([
-            iconTile.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            iconTile.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            iconTile.widthAnchor.constraint(equalToConstant: 40),
-            iconTile.heightAnchor.constraint(equalToConstant: 40),
-
-            iconImg.centerXAnchor.constraint(equalTo: iconTile.centerXAnchor),
-            iconImg.centerYAnchor.constraint(equalTo: iconTile.centerYAnchor),
-
-            textStack.leadingAnchor.constraint(equalTo: iconTile.trailingAnchor, constant: 12),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor),
-            textStack.topAnchor.constraint(equalTo: row.topAnchor),
-            textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-
-            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 42)
+        panes[.permissions] = page([
+            ("系统权限", [
+                makePermissionRow(symbol: "accessibility", title: "辅助功能", subtitle: "识别 Dock 图标，切换和关闭窗口。", badge: axBadge,
+                                  button: makeCompactButton(title: "打开设置…", action: #selector(openAccessibility))),
+                makePermissionRow(symbol: "record.circle", title: "屏幕录制", subtitle: "获取窗口画面以显示实时预览。", badge: screenBadge,
+                                  button: makeCompactButton(title: "打开设置…", action: #selector(openScreenRecording)))
+            ])
         ])
-        return row
+        updatePermissionLabels()
     }
 
     private func makeSectionLabel(_ text: String) -> NSTextField {
@@ -247,7 +225,7 @@ final class SettingsWindowController: NSWindowController {
 
                 let line = NSView()
                 line.wantsLayer = true
-                line.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.32).cgColor
+                line.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.12).cgColor
                 line.translatesAutoresizingMaskIntoConstraints = false
                 dividerWrapper.addSubview(line)
 
@@ -279,6 +257,10 @@ final class SettingsWindowController: NSWindowController {
 
         let icon = makeRowIcon(symbol)
         let textStack = makeRowTextStack(title: title, subtitle: subtitle)
+        if let field = control as? NSControl {
+            field.setAccessibilityLabel(title)
+            if let subtitle { field.setAccessibilityHelp(subtitle) }
+        }
         control.translatesAutoresizingMaskIntoConstraints = false
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -287,7 +269,7 @@ final class SettingsWindowController: NSWindowController {
         row.addSubview(textStack)
         row.addSubview(control)
 
-        let minHeight: CGFloat = subtitle == nil ? 42 : 52
+        let minHeight: CGFloat = subtitle == nil ? 46 : 60
         NSLayoutConstraint.activate([
             row.heightAnchor.constraint(greaterThanOrEqualToConstant: minHeight),
 
@@ -312,6 +294,7 @@ final class SettingsWindowController: NSWindowController {
 
         let icon = makeRowIcon(symbol)
         let textStack = makeRowTextStack(title: title, subtitle: subtitle)
+        button.setAccessibilityLabel("打开“\(title)”系统设置")
         badge.translatesAutoresizingMaskIntoConstraints = false
         button.translatesAutoresizingMaskIntoConstraints = false
         badge.setContentHuggingPriority(.required, for: .horizontal)
@@ -323,7 +306,7 @@ final class SettingsWindowController: NSWindowController {
         row.addSubview(button)
 
         NSLayoutConstraint.activate([
-            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 52),
+            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 66),
 
             icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
             icon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
@@ -347,11 +330,11 @@ final class SettingsWindowController: NSWindowController {
         let stack = NSStackView(views: [titleLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 1
+        stack.spacing = 3
         stack.translatesAutoresizingMaskIntoConstraints = false
         if let subtitle {
             let sub = NSTextField(labelWithString: subtitle)
-            sub.font = .systemFont(ofSize: 11)
+            sub.font = .systemFont(ofSize: 12)
             sub.textColor = .secondaryLabelColor
             stack.addArrangedSubview(sub)
         }
@@ -430,7 +413,7 @@ final class SettingsWindowController: NSWindowController {
 
     private func configureSizeModeControl() -> NSView {
         sizeModePopup.removeAllItems()
-        sizeModePopup.addItems(withTitles: ["固定统一 (Windows 风格)", "按窗口比例动态"])
+        sizeModePopup.addItems(withTitles: ["统一尺寸", "按窗口比例"])
         sizeModePopup.target = self
         sizeModePopup.action = #selector(sizeModeChanged)
         return sizeModePopup
@@ -438,10 +421,10 @@ final class SettingsWindowController: NSWindowController {
 
     private func configureAppearanceControl() -> NSView {
         appearanceControl.segmentCount = 3
-        appearanceControl.setLabel("自动", forSegment: 0)
+        appearanceControl.setLabel("跟随系统", forSegment: 0)
         appearanceControl.setLabel("浅色", forSegment: 1)
         appearanceControl.setLabel("深色", forSegment: 2)
-        appearanceControl.setWidth(56, forSegment: 0)
+        appearanceControl.setWidth(82, forSegment: 0)
         appearanceControl.setWidth(56, forSegment: 1)
         appearanceControl.setWidth(56, forSegment: 2)
         appearanceControl.target = self
@@ -466,7 +449,7 @@ final class SettingsWindowController: NSWindowController {
 
         sizeSlider.doubleValue = settings.previewWidth
         let thumb = settings.thumbnailSize
-        sizeValueLabel.stringValue = "\(Int(thumb.width)) × \(Int(thumb.height)) pt"
+        sizeValueLabel.stringValue = "\(Int(thumb.width)) pt"
 
         sizeModePopup.selectItem(at: settings.sizeMode.rawValue)
         appearanceControl.selectedSegment = settings.appearanceMode.rawValue
@@ -497,7 +480,7 @@ final class SettingsWindowController: NSWindowController {
         let w = (sizeSlider.doubleValue / 4).rounded() * 4
         AppSettings.shared.previewWidth = w
         let thumb = AppSettings.shared.thumbnailSize
-        sizeValueLabel.stringValue = "\(Int(thumb.width)) × \(Int(thumb.height)) pt"
+        sizeValueLabel.stringValue = "\(Int(thumb.width)) pt"
     }
 
     @objc private func sizeModeChanged() {
@@ -564,8 +547,8 @@ private final class GroupCardView: NSView {
 
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.72).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.15).cgColor
         }
     }
 }
@@ -597,6 +580,7 @@ private final class PermissionBadgeView: NSView {
     }
 
     func setGranted(_ granted: Bool) {
+        guard label.stringValue != (granted ? "已授权" : "未授权") else { return }
         let symName = granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
         let color: NSColor = granted ? .systemGreen : .systemOrange
         if let sym = NSImage(systemSymbolName: symName, accessibilityDescription: nil) {

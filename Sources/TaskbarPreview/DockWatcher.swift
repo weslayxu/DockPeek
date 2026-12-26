@@ -31,15 +31,26 @@ private func dockClickEventTapCallback(
 ) -> Unmanaged<CGEvent>? {
     guard let userInfo else { return Unmanaged.passUnretained(event) }
     let watcher = Unmanaged<DockWatcher>.fromOpaque(userInfo).takeUnretainedValue()
-    return MainActor.assumeIsolated {
-        watcher.handleClickEvent(type: type, event: event)
+    // The tap source is installed exclusively on the main run loop. Keep the borrowed event synchronous.
+    nonisolated(unsafe) let borrowed = event
+    let forward = MainActor.assumeIsolated {
+        watcher.handleClickEvent(type: type, event: borrowed) != nil
     }
+    return forward ? Unmanaged.passUnretained(event) : nil
 }
 
 @MainActor
 final class DockWatcher {
-    var onHoverApp: ((HoveredDockApp) -> Void)?
-    var onClickMultiWindowApp: ((HoveredDockApp) -> Void)?
+    var onHoverApp: ((HoveredDockApp, [PreviewWindowInfo]) -> Void)?
+    private var selectedWindows: [PreviewWindowInfo] = []
+    private var scanTask: Task<Void, Never>?
+    private var pendingHover: Task<Void, Never>?
+    private var holdTimer: DispatchWorkItem?
+
+    func updateSnapshot(pid: pid_t, windows: [PreviewWindowInfo]) {
+        guard cachedSelectedApp?.app.processIdentifier == pid else { return }
+        selectedWindows = windows
+    }
     var onLeaveDockAndPanel: (() -> Void)?
     /// Current preview panel frame in AppKit coordinates, queried when deciding whether to hide.
     var panelFrameProvider: (() -> CGRect?)?
@@ -59,7 +70,6 @@ final class DockWatcher {
     private var cachedDockListFrameAX: CGRect?
     private var cachedSelectedIconFrameAX: CGRect?
     private var cachedSelectedApp: HoveredDockApp?
-    private var cachedSelectedWindowCount: Int = 0
 
     private let dockBundleID = "com.apple.dock"
     private var hoverDebounceInterval: TimeInterval { Double(AppSettings.shared.hoverDelayMs) / 1000.0 }
@@ -70,7 +80,6 @@ final class DockWatcher {
     private var dockPID: pid_t?
     private var healthTimer: Timer?
 
-    private var hoverWorkItem: DispatchWorkItem?
     private var hideWorkItem: DispatchWorkItem?
     private var lastHoveredPID: pid_t?
     private var activeDockItemFrame: CGRect?
@@ -81,6 +90,7 @@ final class DockWatcher {
     private var lastTowardPanelTime: TimeInterval = 0
 
     // Mouse monitors exist ONLY while the preview panel is active -> 0% idle overhead.
+    private var dismissalTimer: Timer?
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
 
@@ -97,8 +107,8 @@ final class DockWatcher {
     func stop() {
         healthTimer?.invalidate()
         healthTimer = nil
-        hoverWorkItem?.cancel()
-        hoverWorkItem = nil
+        pendingHover?.cancel()
+        pendingHover = nil
         cancelHideWorkItem()
         stopDismissMonitoring()
         teardownObserver()
@@ -107,18 +117,31 @@ final class DockWatcher {
     func beginDismissMonitoring() {
         refreshCachedDockListFrame()
         guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
+        // A fast move into another application or our settings window can miss the
+        // final mouseMoved event. Recheck in common modes only while a preview is up.
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.dismissalTimer != nil else { return }
+                self.checkPointer(NSEvent.mouseLocation)
+            }
+        }
+        timer.tolerance = 0.012
+        RunLoop.main.add(timer, forMode: .common)
+        dismissalTimer = timer
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             Task { @MainActor in
                 self?.handlePointerEvent(event)
             }
         }
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown]) { [weak self] event in
             self?.handlePointerEvent(event)
             return event
         }
     }
 
     func stopDismissMonitoring() {
+        dismissalTimer?.invalidate()
+        dismissalTimer = nil
         cancelHideWorkItem()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
@@ -214,6 +237,7 @@ final class DockWatcher {
     }
 
     private func teardownEventTap() {
+        holdTimer?.cancel()
         heldMouseDown = nil
         heldHoveredApp = nil
         if let source = eventTapSource {
@@ -229,6 +253,9 @@ final class DockWatcher {
 
     fileprivate func handleClickEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            holdTimer?.cancel()
+            heldMouseDown = nil
+            heldHoveredApp = nil
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
@@ -247,6 +274,7 @@ final class DockWatcher {
 
         switch type {
         case .leftMouseDown:
+            holdTimer?.cancel()
             heldMouseDown = nil
             heldHoveredApp = nil
 
@@ -262,12 +290,19 @@ final class DockWatcher {
                   let iconRectAX = cachedSelectedIconFrameAX,
                   iconRectAX.insetBy(dx: -4, dy: -4).contains(event.location),
                   let hovered = cachedSelectedApp,
-                  cachedSelectedWindowCount >= 2
+                  selectedWindows.count >= 2
             else {
                 return Unmanaged.passUnretained(event)
             }
 
-            heldMouseDown = event.copy()
+            guard let copy = event.copy() else { return Unmanaged.passUnretained(event) }
+            heldMouseDown = copy
+            let timer = DispatchWorkItem { [weak self] in
+                self?.pendingHover?.cancel()
+                self?.replayHeldMouseDownIfNeeded()
+            }
+            holdTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: timer)
             heldMouseDownLocation = event.location
             heldHoveredApp = hovered
             return nil
@@ -289,17 +324,23 @@ final class DockWatcher {
             guard let hovered = heldHoveredApp else {
                 return Unmanaged.passUnretained(event)
             }
+            guard cachedSelectedApp?.app == hovered.app, selectedWindows.count >= 2 else {
+                replayHeldMouseDownAndEvent(event)
+                return nil
+            }
+            holdTimer?.cancel()
             heldMouseDown = nil
             heldHoveredApp = nil
-            hoverWorkItem?.cancel()
+            pendingHover?.cancel()
 
+            let snapshot = selectedWindows
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.cachedSelectedApp?.app == hovered.app else { return }
                 self.lastHoveredPID = hovered.app.processIdentifier
                 self.activeDockItemFrame = hovered.iconFrame
                 self.activeDockPosition = hovered.dockPosition
                 self.refreshCachedDockListFrame()
-                self.onClickMultiWindowApp?(hovered)
+                self.onHoverApp?(hovered, snapshot)
             }
             return nil
 
@@ -310,6 +351,7 @@ final class DockWatcher {
 
     private func replayHeldMouseDownIfNeeded() {
         guard let mouseDown = heldMouseDown else { return }
+        holdTimer?.cancel()
         heldMouseDown = nil
         heldHoveredApp = nil
         mouseDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
@@ -325,11 +367,13 @@ final class DockWatcher {
     }
 
     private func teardownObserver() {
+        pendingHover?.cancel()
+        scanTask?.cancel()
         teardownEventTap()
         cachedDockListFrameAX = nil
         cachedSelectedIconFrameAX = nil
         cachedSelectedApp = nil
-        cachedSelectedWindowCount = 0
+        selectedWindows = []
         if let observer = axObserver, let list = dockListElement {
             AXObserverRemoveNotification(observer, list, kAXSelectedChildrenChangedNotification as CFString)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -339,14 +383,13 @@ final class DockWatcher {
         dockPID = nil
     }
 
-    fileprivate func handleSelectionChanged() {
-        hoverWorkItem?.cancel()
-        cancelHideWorkItem()
-
+    func handleSelectionChanged() {
+        scanTask?.cancel()
+        pendingHover?.cancel()
         guard let selected = selectedDockItem() else {
             cachedSelectedIconFrameAX = nil
             cachedSelectedApp = nil
-            cachedSelectedWindowCount = 0
+            selectedWindows = []
             scheduleHideIfOutside()
             return
         }
@@ -354,7 +397,7 @@ final class DockWatcher {
         guard Self.subrole(of: selected) == "AXApplicationDockItem" else {
             cachedSelectedIconFrameAX = nil
             cachedSelectedApp = nil
-            cachedSelectedWindowCount = 0
+            selectedWindows = []
             scheduleHideIfOutside()
             return
         }
@@ -364,7 +407,7 @@ final class DockWatcher {
         else {
             cachedSelectedIconFrameAX = nil
             cachedSelectedApp = nil
-            cachedSelectedWindowCount = 0
+            selectedWindows = []
             scheduleHideIfOutside()
             return
         }
@@ -380,11 +423,18 @@ final class DockWatcher {
             screen: screen
         )
 
+        cancelHideWorkItem()
         // Refresh unified in-memory cache (same WindowFinder rules as hover preview).
         refreshCachedDockListFrame()
         cachedSelectedIconFrameAX = iconFrameAX
+        if cachedSelectedApp?.app != app { selectedWindows = [] }
         cachedSelectedApp = hovered
-        cachedSelectedWindowCount = WindowFinder.windows(for: app).count
+        let scan = Task { @MainActor [weak self] in
+            let windows = await WindowFinder.scan(app)
+            guard !Task.isCancelled else { return }
+            self?.updateSnapshot(pid: app.processIdentifier, windows: windows)
+        }
+        scanTask = scan
 
         // Do NOT rebuild cards or restart SCStream if we are already previewing this exact app.
         if lastHoveredPID == app.processIdentifier && panelFrameProvider?() != nil {
@@ -414,25 +464,25 @@ final class DockWatcher {
             delay = hoverDebounceInterval
         }
 
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+        pendingHover = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            await scan.value
+            guard !Task.isCancelled, let self, self.cachedSelectedApp?.app == app else { return }
             self.lastHoveredPID = app.processIdentifier
             self.activeDockItemFrame = iconFrame
             self.activeDockPosition = position
-            self.refreshCachedDockListFrame()
-            self.onHoverApp?(hovered)
+            self.onHoverApp?(hovered, self.selectedWindows)
         }
-        hoverWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func handlePointerEvent(_ event: NSEvent) {
+        guard dismissalTimer != nil else { return }
         if event.type == .leftMouseDown || event.type == .rightMouseDown {
             let loc = NSEvent.mouseLocation
             if let panelFrame = panelFrameProvider?(), panelFrame.contains(loc) {
                 return
             }
-            hoverWorkItem?.cancel()
+            pendingHover?.cancel()
             stopDismissMonitoring()
             onLeaveDockAndPanel?()
             return
@@ -440,6 +490,10 @@ final class DockWatcher {
 
         let loc = NSEvent.mouseLocation
         trackPointerDirection(loc)
+        checkPointer(loc)
+    }
+
+    private func checkPointer(_ loc: CGPoint) {
         if isPointerInSafeZone(loc) {
             cancelHideWorkItem()
         } else {
@@ -468,7 +522,7 @@ final class DockWatcher {
             // Cancel any pending accidental icon-switch timer while actively aiming toward the preview strip.
             if let count = windowCountProvider?(), count > 1,
                isPointInsideSafeZoneCone(loc, panelFrame: panelFrameProvider?(), windowCount: count) {
-                hoverWorkItem?.cancel()
+                pendingHover?.cancel()
             }
         }
     }
@@ -542,7 +596,7 @@ final class DockWatcher {
             self.hideWorkItem = nil
             let loc = NSEvent.mouseLocation
             if !self.isPointerInSafeZone(loc) {
-                self.hoverWorkItem?.cancel()
+                self.pendingHover?.cancel()
                 self.stopDismissMonitoring()
                 self.onLeaveDockAndPanel?()
             }
