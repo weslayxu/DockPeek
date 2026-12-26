@@ -24,6 +24,7 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("ScreenCaptureKit")
             ]
-        )
+        ),
+        .testTarget(name: "TaskbarPreviewTests", dependencies: ["TaskbarPreview"])
     ]
 )
