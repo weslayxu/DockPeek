@@ -773,90 +773,120 @@ private final class CloseLightButton: NSView {
     }
 }
 
-/// Zero-idle-overhead title view: truncates cleanly at rest, smoothly scrolls on hover only when overflowing.
+/// Zero-idle-overhead title view powered by CATextLayer:
+/// truncates cleanly at rest, smoothly scrolls full unwrapped text on hover without clipping.
 private final class MarqueeTitleView: NSView {
-    private let label = NSTextField(labelWithString: "")
+    private let textLayer = CATextLayer()
+    private let titleText: String
     private let normalFont = NSFont.systemFont(ofSize: 13, weight: .medium)
     private let highlightedFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private var currentFont: NSFont
     private var isScrolling = false
 
     init(title: String) {
+        self.titleText = title
+        self.currentFont = normalFont
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
 
-        label.stringValue = title
-        label.font = normalFont
-        label.textColor = .labelColor
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
-        label.wantsLayer = true
-        addSubview(label)
+        textLayer.string = title
+        textLayer.font = normalFont
+        textLayer.fontSize = 13
+        textLayer.alignmentMode = .left
+        textLayer.truncationMode = .end
+        textLayer.isWrapped = false
+        textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        textLayer.foregroundColor = NSColor.labelColor.cgColor
+        layer?.addSublayer(textLayer)
     }
 
     func setHighlighted(_ highlighted: Bool) {
-        label.font = highlighted ? highlightedFont : normalFont
-        label.textColor = highlighted ? .labelColor : .secondaryLabelColor
+        currentFont = highlighted ? highlightedFont : normalFont
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        textLayer.font = currentFont
+        textLayer.foregroundColor = (highlighted ? NSColor.labelColor : NSColor.secondaryLabelColor).cgColor
+        CATransaction.commit()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        textLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            textLayer.foregroundColor = (currentFont == highlightedFont ? NSColor.labelColor : NSColor.secondaryLabelColor).cgColor
+        }
+    }
+
+    private func measuredTextSize() -> CGSize {
+        let attr = NSAttributedString(string: titleText, attributes: [.font: currentFont])
+        let size = attr.size()
+        return CGSize(width: ceil(size.width), height: ceil(size.height))
+    }
+
     override func layout() {
         super.layout()
         guard !isScrolling else { return }
+        let lineHeight = measuredTextSize().height
+        let y = ((bounds.height - lineHeight) / 2).rounded()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let labelHeight = label.intrinsicContentSize.height
-        let y = ((bounds.height - labelHeight) / 2).rounded()
-        label.frame = CGRect(x: 0, y: y, width: bounds.width, height: labelHeight)
+        textLayer.frame = CGRect(x: 0, y: y, width: bounds.width, height: lineHeight)
+        textLayer.transform = CATransform3DIdentity
         CATransaction.commit()
     }
 
     func startScrollingIfNeeded() {
-        // Ensure latest bounds (e.g. after switching font weight to semibold) before measuring overflow.
         layoutSubtreeIfNeeded()
-        let fullWidth = ceil(label.intrinsicContentSize.width)
+        let textSize = measuredTextSize()
         let visibleWidth = floor(bounds.width)
-        let overflow = fullWidth - visibleWidth
+        let overflow = textSize.width - visibleWidth
         guard visibleWidth > 0, overflow > 4 else { return }
 
-        label.layer?.removeAnimation(forKey: "marqueeScroll")
+        textLayer.removeAnimation(forKey: "marqueeScroll")
         isScrolling = true
+
+        let y = ((bounds.height - textSize.height) / 2).rounded()
+        let scrollDistance = overflow + 12
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        label.lineBreakMode = .byClipping
-        let labelHeight = label.intrinsicContentSize.height
-        let y = ((bounds.height - labelHeight) / 2).rounded()
-        label.frame = CGRect(x: 0, y: y, width: fullWidth + 8, height: labelHeight)
+        textLayer.truncationMode = .none
+        textLayer.transform = CATransform3DIdentity
+        textLayer.frame = CGRect(x: 0, y: y, width: textSize.width + 12, height: textSize.height)
         CATransaction.commit()
 
-        // Use transform.translation.x (always 0 -> -overflow) so animation never depends on anchorPoint / stale position.x.
         let animation = CABasicAnimation(keyPath: "transform.translation.x")
         animation.fromValue = 0
-        animation.toValue = -(overflow + 8)
-        animation.duration = max(1.6, Double(overflow) / 36.0)
+        animation.toValue = -scrollDistance
+        animation.duration = max(1.8, Double(scrollDistance) / 38.0)
         animation.beginTime = CACurrentMediaTime() + 0.3
         animation.autoreverses = true
         animation.repeatCount = .infinity
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         animation.fillMode = .backwards
-        label.layer?.add(animation, forKey: "marqueeScroll")
+        textLayer.add(animation, forKey: "marqueeScroll")
     }
 
     func stopAndReset() {
         guard isScrolling else { return }
         isScrolling = false
+        let lineHeight = measuredTextSize().height
+        let y = ((bounds.height - lineHeight) / 2).rounded()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        label.layer?.removeAnimation(forKey: "marqueeScroll")
-        label.layer?.transform = CATransform3DIdentity
-        label.lineBreakMode = .byTruncatingTail
-        let labelHeight = label.intrinsicContentSize.height
-        let y = ((bounds.height - labelHeight) / 2).rounded()
-        label.frame = CGRect(x: 0, y: y, width: bounds.width, height: labelHeight)
+        textLayer.removeAnimation(forKey: "marqueeScroll")
+        textLayer.transform = CATransform3DIdentity
+        textLayer.truncationMode = .end
+        textLayer.frame = CGRect(x: 0, y: y, width: bounds.width, height: lineHeight)
         CATransaction.commit()
     }
 }
