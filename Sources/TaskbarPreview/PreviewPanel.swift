@@ -806,40 +806,57 @@ private final class MarqueeTitleView: NSView {
     override func layout() {
         super.layout()
         guard !isScrolling else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         let labelHeight = label.intrinsicContentSize.height
         let y = ((bounds.height - labelHeight) / 2).rounded()
         label.frame = CGRect(x: 0, y: y, width: bounds.width, height: labelHeight)
+        CATransaction.commit()
     }
 
     func startScrollingIfNeeded() {
-        let fullWidth = label.intrinsicContentSize.width
-        let overflow = fullWidth - bounds.width
-        guard overflow > 4 else { return }
+        // Ensure latest bounds (e.g. after switching font weight to semibold) before measuring overflow.
+        layoutSubtreeIfNeeded()
+        let fullWidth = ceil(label.intrinsicContentSize.width)
+        let visibleWidth = floor(bounds.width)
+        let overflow = fullWidth - visibleWidth
+        guard visibleWidth > 0, overflow > 4 else { return }
 
+        label.layer?.removeAnimation(forKey: "marqueeScroll")
         isScrolling = true
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         label.lineBreakMode = .byClipping
         let labelHeight = label.intrinsicContentSize.height
         let y = ((bounds.height - labelHeight) / 2).rounded()
         label.frame = CGRect(x: 0, y: y, width: fullWidth + 8, height: labelHeight)
+        CATransaction.commit()
 
-        let animation = CABasicAnimation(keyPath: "position.x")
-        let baseX = label.layer?.position.x ?? 0
-        animation.fromValue = baseX
-        animation.toValue = baseX - overflow - 8
+        // Use transform.translation.x (always 0 -> -overflow) so animation never depends on anchorPoint / stale position.x.
+        let animation = CABasicAnimation(keyPath: "transform.translation.x")
+        animation.fromValue = 0
+        animation.toValue = -(overflow + 8)
         animation.duration = max(1.6, Double(overflow) / 36.0)
-        animation.beginTime = CACurrentMediaTime() + 0.25
+        animation.beginTime = CACurrentMediaTime() + 0.3
         animation.autoreverses = true
         animation.repeatCount = .infinity
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        animation.fillMode = .backwards
         label.layer?.add(animation, forKey: "marqueeScroll")
     }
 
     func stopAndReset() {
         guard isScrolling else { return }
         isScrolling = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         label.layer?.removeAnimation(forKey: "marqueeScroll")
+        label.layer?.transform = CATransform3DIdentity
         label.lineBreakMode = .byTruncatingTail
-        needsLayout = true
-        layoutSubtreeIfNeeded()
+        let labelHeight = label.intrinsicContentSize.height
+        let y = ((bounds.height - labelHeight) / 2).rounded()
+        label.frame = CGRect(x: 0, y: y, width: bounds.width, height: labelHeight)
+        CATransaction.commit()
     }
 }
