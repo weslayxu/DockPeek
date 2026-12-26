@@ -55,6 +55,12 @@ final class DockWatcher {
     private var heldMouseDownLocation: CGPoint = .zero
     private var heldHoveredApp: HoveredDockApp?
 
+    // Pure in-memory caches used by CGEventTap so leftMouseDown never blocks on AX IPC or full window scans.
+    private var cachedDockListFrameAX: CGRect?
+    private var cachedSelectedIconFrameAX: CGRect?
+    private var cachedSelectedApp: HoveredDockApp?
+    private var cachedSelectedWindowCount: Int = 0
+
     private let dockBundleID = "com.apple.dock"
     private var hoverDebounceInterval: TimeInterval { Double(AppSettings.shared.hoverDelayMs) / 1000.0 }
     private var hideDelayInterval: TimeInterval { Double(AppSettings.shared.hideDelayMs) / 1000.0 }
@@ -92,7 +98,8 @@ final class DockWatcher {
         healthTimer?.invalidate()
         healthTimer = nil
         hoverWorkItem?.cancel()
-        hideWorkItem?.cancel()
+        hoverWorkItem = nil
+        cancelHideWorkItem()
         stopDismissMonitoring()
         teardownObserver()
     }
@@ -112,8 +119,7 @@ final class DockWatcher {
     }
 
     func stopDismissMonitoring() {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
+        cancelHideWorkItem()
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
             globalMouseMonitor = nil
@@ -129,10 +135,17 @@ final class DockWatcher {
         lastTowardPanelTime = 0
     }
 
+    private func cancelHideWorkItem() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+    }
+
     private func refreshCachedDockListFrame() {
         if let list = dockListElement, let listFrameAX = Self.frame(of: list) {
+            cachedDockListFrameAX = listFrameAX.insetBy(dx: -6, dy: -6)
             cachedDockListFrame = Self.convertAXRectToAppKit(listFrameAX).insetBy(dx: -6, dy: -6)
         } else {
+            cachedDockListFrameAX = nil
             cachedDockListFrame = nil
         }
     }
@@ -243,34 +256,20 @@ final class DockWatcher {
                 return Unmanaged.passUnretained(event)
             }
 
-            // Fast reject: ignore clicks outside the Dock list rectangle (zero overhead on normal clicks).
-            guard let list = dockListElement,
-                  let listRectAX = Self.frame(of: list),
-                  listRectAX.insetBy(dx: -4, dy: -4).contains(event.location)
+            // Pure in-memory hit test — zero AX IPC and zero window enumeration inside the event tap callback.
+            guard let listRectAX = cachedDockListFrameAX,
+                  listRectAX.contains(event.location),
+                  let iconRectAX = cachedSelectedIconFrameAX,
+                  iconRectAX.insetBy(dx: -4, dy: -4).contains(event.location),
+                  let hovered = cachedSelectedApp,
+                  cachedSelectedWindowCount >= 2
             else {
                 return Unmanaged.passUnretained(event)
             }
-
-            guard let selected = selectedDockItem(),
-                  Self.subrole(of: selected) == "AXApplicationDockItem",
-                  let app = resolveRunningApplication(for: selected),
-                  let iconFrameAX = Self.frame(of: selected),
-                  iconFrameAX.insetBy(dx: -4, dy: -4).contains(event.location)
-            else {
-                return Unmanaged.passUnretained(event)
-            }
-
-            guard WindowFinder.quickWindowCount(for: app.processIdentifier) >= 2 else {
-                return Unmanaged.passUnretained(event)
-            }
-
-            let position = PrivateAPIs.dockPosition()
-            let iconFrame = Self.convertAXRectToAppKit(iconFrameAX)
-            let screen = Self.screenContaining(rect: iconFrame) ?? NSScreen.main ?? NSScreen.screens[0]
 
             heldMouseDown = event.copy()
             heldMouseDownLocation = event.location
-            heldHoveredApp = HoveredDockApp(app: app, iconFrame: iconFrame, dockPosition: position, screen: screen)
+            heldHoveredApp = hovered
             return nil
 
         case .leftMouseDragged:
@@ -280,10 +279,11 @@ final class DockWatcher {
             let dx = event.location.x - heldMouseDownLocation.x
             let dy = event.location.y - heldMouseDownLocation.y
             if hypot(dx, dy) >= dragThreshold {
-                // User is dragging the Dock icon -> replay original mouseDown so macOS handles reordering normally.
-                replayHeldMouseDownIfNeeded()
+                // Replay original mouseDown followed by this drag event so macOS receives a valid drag sequence.
+                replayHeldMouseDownAndEvent(event)
             }
-            return Unmanaged.passUnretained(event)
+            // Swallow drags below threshold so Dock never sees a mouseDragged without a preceding mouseDown.
+            return nil
 
         case .leftMouseUp:
             guard let hovered = heldHoveredApp else {
@@ -316,8 +316,20 @@ final class DockWatcher {
         mouseDown.post(tap: .cgSessionEventTap)
     }
 
+    private func replayHeldMouseDownAndEvent(_ trailingEvent: CGEvent) {
+        replayHeldMouseDownIfNeeded()
+        if let copy = trailingEvent.copy() {
+            copy.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+            copy.post(tap: .cgSessionEventTap)
+        }
+    }
+
     private func teardownObserver() {
         teardownEventTap()
+        cachedDockListFrameAX = nil
+        cachedSelectedIconFrameAX = nil
+        cachedSelectedApp = nil
+        cachedSelectedWindowCount = 0
         if let observer = axObserver, let list = dockListElement {
             AXObserverRemoveNotification(observer, list, kAXSelectedChildrenChangedNotification as CFString)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -329,14 +341,20 @@ final class DockWatcher {
 
     fileprivate func handleSelectionChanged() {
         hoverWorkItem?.cancel()
-        hideWorkItem?.cancel()
+        cancelHideWorkItem()
 
         guard let selected = selectedDockItem() else {
+            cachedSelectedIconFrameAX = nil
+            cachedSelectedApp = nil
+            cachedSelectedWindowCount = 0
             scheduleHideIfOutside()
             return
         }
 
         guard Self.subrole(of: selected) == "AXApplicationDockItem" else {
+            cachedSelectedIconFrameAX = nil
+            cachedSelectedApp = nil
+            cachedSelectedWindowCount = 0
             scheduleHideIfOutside()
             return
         }
@@ -344,21 +362,15 @@ final class DockWatcher {
         guard let app = resolveRunningApplication(for: selected),
               let iconFrameAX = Self.frame(of: selected)
         else {
+            cachedSelectedIconFrameAX = nil
+            cachedSelectedApp = nil
+            cachedSelectedWindowCount = 0
             scheduleHideIfOutside()
             return
         }
 
         let position = PrivateAPIs.dockPosition()
         let iconFrame = Self.convertAXRectToAppKit(iconFrameAX)
-
-        // Do NOT rebuild cards or restart SCStream if we are already previewing this exact app.
-        if lastHoveredPID == app.processIdentifier && panelFrameProvider?() != nil {
-            activeDockItemFrame = iconFrame
-            activeDockPosition = position
-            refreshCachedDockListFrame()
-            return
-        }
-
         let screen = Self.screenContaining(rect: iconFrame) ?? NSScreen.main ?? NSScreen.screens[0]
 
         let hovered = HoveredDockApp(
@@ -367,6 +379,19 @@ final class DockWatcher {
             dockPosition: position,
             screen: screen
         )
+
+        // Refresh unified in-memory cache (same WindowFinder rules as hover preview).
+        refreshCachedDockListFrame()
+        cachedSelectedIconFrameAX = iconFrameAX
+        cachedSelectedApp = hovered
+        cachedSelectedWindowCount = WindowFinder.windows(for: app).count
+
+        // Do NOT rebuild cards or restart SCStream if we are already previewing this exact app.
+        if lastHoveredPID == app.processIdentifier && panelFrameProvider?() != nil {
+            activeDockItemFrame = iconFrame
+            activeDockPosition = position
+            return
+        }
 
         // Determine hover / cross-icon switch delay.
         // - Single-window previews sit directly above the icon -> keep snappy switching.
@@ -416,8 +441,7 @@ final class DockWatcher {
         let loc = NSEvent.mouseLocation
         trackPointerDirection(loc)
         if isPointerInSafeZone(loc) {
-            hideWorkItem?.cancel()
-            hideWorkItem = nil
+            cancelHideWorkItem()
         } else {
             scheduleHideIfOutside()
         }

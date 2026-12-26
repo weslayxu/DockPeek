@@ -10,9 +10,14 @@ import ScreenCaptureKit
 /// Streams directly into CALayer.contents via IOSurface (no CGImage conversion, no CPU scaling).
 @MainActor
 final class LiveCaptureManager {
+    private struct CancelState {
+        var generation: UInt64 = 0
+        var cancelledIDs = Set<CGWindowID>()
+    }
+
+    private let maxConcurrentStarts = 4
     private var streams: [CGWindowID: WindowStreamSession] = [:]
-    private var cancelledWindowIDs = Set<CGWindowID>()
-    private var generation: UInt64 = 0
+    private let cancelState = OSAllocatedUnfairLock(initialState: CancelState())
     private var startTask: Task<Void, Never>?
 
     // Short TTL cache avoids expensive cross-process full-window-list enumeration during quick Dock sweeps.
@@ -25,25 +30,25 @@ final class LiveCaptureManager {
         backingScaleFactor: CGFloat
     ) {
         stopAll()
-        let currentGen = generation
+        let currentGen = cancelState.withLock { $0.generation }
         let targetFPS = AppSettings.shared.fps
         let usePlaceholder = AppSettings.shared.usePrivatePlaceholder
 
         guard !targets.isEmpty else { return }
 
-        // Step 1: Fetch placeholder frames off the main thread via SkyLight so UI stays responsive.
+        // Step 1: Fetch placeholder frames off the main thread via SkyLight, checking cancellation BEFORE each capture.
         if usePlaceholder {
             let placeholderItems = targets.map { (id: $0.window.id, layer: WeakLayerBox(layer: $0.layer)) }
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            let stateRef = cancelState
+            DispatchQueue.global(qos: .userInteractive).async {
                 for item in placeholderItems {
+                    let shouldSkip = stateRef.withLock { $0.generation != currentGen || $0.cancelledIDs.contains(item.id) }
+                    if shouldSkip { break }
+
                     guard let image = PrivateAPIs.capturePlaceholderImage(windowID: item.id) else { continue }
                     DispatchQueue.main.async {
-                        guard let self,
-                              self.generation == currentGen,
-                              !self.cancelledWindowIDs.contains(item.id),
-                              let layer = item.layer.layer
-                        else { return }
-                        // Only apply placeholder if live IOSurface hasn't already arrived.
+                        let cancelled = stateRef.withLock { $0.generation != currentGen || $0.cancelledIDs.contains(item.id) }
+                        guard !cancelled, let layer = item.layer.layer else { return }
                         if layer.contents == nil {
                             CATransaction.begin()
                             CATransaction.setDisableActions(true)
@@ -55,7 +60,7 @@ final class LiveCaptureManager {
             }
         }
 
-        // Step 2: Concurrently spin up IOSurface-backed SCStreams for non-minimized windows.
+        // Step 2: Spin up IOSurface-backed SCStreams with bounded concurrency.
         startTask = Task { [weak self] in
             guard let self else { return }
             let neededIDs = Set(targets.filter { !$0.window.isMinimized }.map { $0.window.id })
@@ -65,15 +70,18 @@ final class LiveCaptureManager {
                 return
             }
 
-            guard !Task.isCancelled, self.generation == currentGen else { return }
+            guard !Task.isCancelled else { return }
+            let activeGen = self.cancelState.withLock { $0.generation }
+            guard activeGen == currentGen else { return }
 
             let scMap = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
 
             var sessionsToStart: [WindowStreamSession] = []
             for target in targets {
-                guard !Task.isCancelled, self.generation == currentGen else { return }
+                guard !Task.isCancelled else { return }
                 let wid = target.window.id
-                guard !self.cancelledWindowIDs.contains(wid),
+                let skip = self.cancelState.withLock { $0.generation != currentGen || $0.cancelledIDs.contains(wid) }
+                guard !skip,
                       !target.window.isMinimized,
                       let scWindow = scMap[wid],
                       scWindow.frame.width > 1,
@@ -103,10 +111,17 @@ final class LiveCaptureManager {
             }
 
             guard !sessionsToStart.isEmpty else { return }
+            let limit = self.maxConcurrentStarts
             await withTaskGroup(of: Void.self) { group in
-                for session in sessionsToStart {
-                    group.addTask {
-                        await session.start()
+                var iterator = sessionsToStart.makeIterator()
+                for _ in 0..<min(limit, sessionsToStart.count) {
+                    if let session = iterator.next() {
+                        group.addTask { await session.start() }
+                    }
+                }
+                while await group.next() != nil {
+                    if let session = iterator.next() {
+                        group.addTask { await session.start() }
                     }
                 }
             }
@@ -122,7 +137,7 @@ final class LiveCaptureManager {
             }
         }
         guard let fresh = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else {
-            return cachedContent
+            return nil
         }
         cachedContent = fresh
         cachedContentTime = Date()
@@ -130,26 +145,26 @@ final class LiveCaptureManager {
     }
 
     func stop(windowID: CGWindowID) {
-        cancelledWindowIDs.insert(windowID)
+        _ = cancelState.withLock { $0.cancelledIDs.insert(windowID) }
         if let session = streams.removeValue(forKey: windowID) {
             Task { await session.stop() }
         }
     }
 
     func stopAll() {
-        generation &+= 1
+        cancelState.withLock {
+            $0.generation &+= 1
+            $0.cancelledIDs.removeAll()
+        }
         startTask?.cancel()
         startTask = nil
-        cancelledWindowIDs.removeAll()
         let active = Array(streams.values)
         streams.removeAll()
         if !active.isEmpty {
             Task {
                 await withTaskGroup(of: Void.self) { group in
                     for session in active {
-                        group.addTask {
-                            await session.stop()
-                        }
+                        group.addTask { await session.stop() }
                     }
                 }
             }
@@ -161,6 +176,8 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
     private struct State {
         var stream: SCStream?
         var isStopped = false
+        var pendingSurface: IOSurface?
+        var isFlushScheduled = false
     }
 
     private let window: SCWindow
@@ -186,7 +203,6 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let config = SCStreamConfiguration()
 
-        // Match thumbnail pixel dimensions directly so WindowServer scales once on GPU.
         config.width = Int(pixelSize.width)
         config.height = Int(pixelSize.height)
         config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
@@ -218,6 +234,8 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
     func stop() async {
         let currentStream = state.withLock { s -> SCStream? in
             s.isStopped = true
+            s.pendingSurface = nil
+            s.isFlushScheduled = false
             let existing = s.stream
             s.stream = nil
             return existing
@@ -236,21 +254,40 @@ private final class WindowStreamSession: NSObject, SCStreamOutput, @unchecked Se
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        let stopped = state.withLock { $0.isStopped }
-        guard !stopped, type == .screen else { return }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+        guard type == .screen,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue()
         else { return }
 
+        // Coalesce frames so the main thread only ever displays the latest IOSurface (prevents backlog).
+        let shouldSchedule = state.withLock { s -> Bool in
+            guard !s.isStopped else { return false }
+            s.pendingSurface = ioSurface
+            if s.isFlushScheduled {
+                return false
+            }
+            s.isFlushScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+
         let box = layerBox
-        // Direct IOSurface -> CALayer.contents handoff on main thread without creating CGImage.
-        DispatchQueue.main.async { [weak self, ioSurface] in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let stoppedNow = self.state.withLock { $0.isStopped }
-            guard !stoppedNow, let layer = box.layer else { return }
+            let surface = self.state.withLock { s -> IOSurface? in
+                s.isFlushScheduled = false
+                guard !s.isStopped else {
+                    s.pendingSurface = nil
+                    return nil
+                }
+                let latest = s.pendingSurface
+                s.pendingSurface = nil
+                return latest
+            }
+            guard let surface, let layer = box.layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer.contents = ioSurface
+            layer.contents = surface
             CATransaction.commit()
         }
     }

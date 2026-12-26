@@ -353,10 +353,16 @@ final class PreviewPanel: NSPanel {
         }
         stackView.layoutSubtreeIfNeeded()
         let contentSize = stackView.fittingSize
+        let totalDocWidth = contentSize.width + panelPadding * 2
+        let totalDocHeight = contentSize.height + panelPadding * 2
         let newSize = CGSize(
-            width: min(frame.width, contentSize.width + panelPadding * 2),
-            height: contentSize.height + panelPadding * 2
+            width: min(frame.width, totalDocWidth),
+            height: totalDocHeight
         )
+        if let docView = scrollView.documentView {
+            docView.setFrameSize(CGSize(width: max(newSize.width, totalDocWidth), height: totalDocHeight))
+            docView.layoutSubtreeIfNeeded()
+        }
         let newOrigin = CGPoint(x: frame.midX - newSize.width / 2, y: frame.origin.y)
         let newFrame = CGRect(origin: newOrigin, size: newSize)
 
@@ -806,7 +812,9 @@ private final class MarqueeTitleView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         textLayer.font = currentFont
-        textLayer.foregroundColor = (highlighted ? NSColor.labelColor : NSColor.secondaryLabelColor).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            textLayer.foregroundColor = (highlighted ? NSColor.labelColor : NSColor.secondaryLabelColor).cgColor
+        }
         CATransaction.commit()
     }
 
@@ -849,7 +857,7 @@ private final class MarqueeTitleView: NSView {
         let textSize = measuredTextSize()
         let visibleWidth = floor(bounds.width)
         let overflow = textSize.width - visibleWidth
-        guard visibleWidth > 0, overflow > 4 else { return }
+        guard visibleWidth > 0, overflow > 1 else { return }
 
         textLayer.removeAnimation(forKey: "marqueeScroll")
         isScrolling = true
